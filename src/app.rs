@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::{self, Config};
+use crate::os::OsRelease;
 use crate::panel::{self, Panel};
 use crate::privacy;
 use crate::theme::{self, THEMES, Theme};
@@ -47,6 +48,8 @@ pub struct App {
     pub status: Option<String>,
     /// The machine's hostname, if it could be read. Shown in the header.
     pub hostname: Option<String>,
+    /// The distro's identity from `/etc/os-release` (its name is in the title's tagline).
+    pub os: OsRelease,
     /// The settings read at start-up.
     pub config: Config,
     /// Where `tuxforge.conf` lives; the theme picker saves there.
@@ -72,6 +75,7 @@ impl App {
             search: String::new(),
             status: None,
             hostname: privacy::hostname(),
+            os: OsRelease::load(),
             config,
             config_path,
             panels: View::ALL.iter().map(|&v| panel::for_view(v)).collect(),

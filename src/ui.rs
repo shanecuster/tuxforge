@@ -1,14 +1,19 @@
 //! Drawing: turns an [`App`] into what's on screen.
 //!
-//! The screen has three bands:
+//! On a tall, wide window the screen has four bands:
 //! ```text
-//!  tuxforge  Overview  Hardware  Software  Updates  Insights        hostname
+//!               ▀█▀ █ █ ▀▄▀ █▀▀ █▀█ █▀█ █▀▀ █▀▀
+//!                █  █ █ ▄▀▄ █▀  █ █ █▀▄ █ █ █▀▀     the big title (banner.rs)
+//!                ▀  ▀▀▀ ▀ ▀ ▀   ▀▀▀ ▀ ▀ ▀▀▀ ▀▀▀
+//!                  CachyOS · Wednesday, December 23
+//!   Overview  Hardware  Software  Updates  Insights                hostname
 //! ┌ System ──────────────┐┌ Usage ───────────────┐
 //! │ cards from the view  ││                      │
 //! └──────────────────────┘└──────────────────────┘
 //!  o h s u i views · t theme · r refresh · / search · x screenshot · q quit
 //! ```
-//! plus the theme picker drawn on top when it is open. Every colour comes from the theme.
+//! plus the theme picker drawn on top when it is open. On a short or narrow window the
+//! title shrinks to one line: "tuxforge" in bold at the start of the tab line. Every colour comes from the theme.
 
 use ratatui::{
     Frame,
@@ -19,6 +24,7 @@ use ratatui::{
 };
 
 use crate::app::{App, Mode};
+use crate::banner;
 use crate::panel::{self, Ctx};
 use crate::privacy::{self, Private};
 use crate::theme::{THEMES, color};
@@ -34,14 +40,23 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         frame.area(),
     );
 
-    let [header, body, footer] = Layout::vertical([
+    // The big title when there's room, otherwise no title band (the tab line carries the
+    // name instead).
+    let area = frame.area();
+    let big_title = banner::fits(area.width, area.height);
+    let title_height = if big_title { banner::HEIGHT } else { 0 };
+    let [title, header, body, footer] = Layout::vertical([
+        Constraint::Length(title_height),
         Constraint::Length(1),
         Constraint::Min(0),
         Constraint::Length(1),
     ])
-    .areas(frame.area());
+    .areas(area);
 
-    draw_header(frame, header, app);
+    if big_title {
+        banner::draw(frame, title, theme, &tagline(app));
+    }
+    draw_header(frame, header, app, !big_title);
     let more_below = draw_body(frame, body, app);
     draw_footer(frame, footer, app, more_below);
 
@@ -50,15 +65,29 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
-/// The top line: app name, view tabs, and the hostname (or the screenshot badge) on the right.
-fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
+/// The words under the big title: the distro's name and today's date, e.g.
+/// "CachyOS · Wednesday, December 23".
+fn tagline(app: &App) -> String {
+    let today = chrono::Local::now().format("%A, %B %-d");
+    format!("{} · {today}", app.os.pretty_name)
+}
+
+/// The tab line: the view tabs, and the hostname (or the screenshot badge) on the right.
+/// `with_name` puts "tuxforge" at the start, for when the big title isn't shown.
+fn draw_header(frame: &mut Frame, area: Rect, app: &App, with_name: bool) {
     let theme = app.theme;
-    let mut spans = vec![Span::styled(
-        " tuxforge ",
-        Style::new()
-            .fg(color(theme.accent))
-            .add_modifier(Modifier::BOLD),
-    )];
+    let mut spans = Vec::new();
+    if with_name {
+        spans.push(Span::styled(
+            " tuxforge ",
+            Style::new()
+                .fg(color(theme.accent))
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        // Line the first tab up with the cards' left border.
+        spans.push(Span::raw(" "));
+    }
 
     // One tab per view. The key letter is underlined; the current tab is filled in.
     for view in View::ALL {
@@ -271,7 +300,7 @@ mod tests {
 
     #[test]
     fn header_shows_name_tabs_and_hostname() {
-        let screen = render(&mut app(), 120, 30);
+        let screen = render(&mut app(), 120, 20);
         assert!(screen.contains("tuxforge"));
         for view in View::ALL {
             assert!(screen.contains(view.title()), "{view:?}");
@@ -279,6 +308,23 @@ mod tests {
         assert!(screen.contains("test-host-name"));
         // The Overview's cards are drawn.
         assert!(screen.contains("System"));
+    }
+
+    #[test]
+    fn tall_wide_windows_get_the_big_title() {
+        let screen = render(&mut app(), 100, 40);
+        assert!(screen.contains("▀█▀ █ █ ▀▄▀"));
+        // The name isn't repeated on the tab line.
+        assert!(!screen.contains(" tuxforge "));
+    }
+
+    #[test]
+    fn short_or_narrow_windows_get_the_one_line_title() {
+        for (w, h) in [(100, banner::MIN_ROWS - 1), (banner::MIN_COLUMNS - 1, 40)] {
+            let screen = render(&mut app(), w, h);
+            assert!(!screen.contains("▀█▀"), "{w}x{h}");
+            assert!(screen.contains(" tuxforge "), "{w}x{h}");
+        }
     }
 
     #[test]

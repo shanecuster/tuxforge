@@ -28,6 +28,7 @@ Five views, switched the way zerohour switches between events and stats. Each vi
 - **Visuals:** braille history graphs, a per-core heatmap, color-coded gauges and cards that reflow on small terminals.
 - **Screenshot mode:** hides IP and MAC addresses, serial numbers and the hostname.
 - **Logo:** matches the detected distro, with Tux as the fallback.
+- **Title:** a big “tuxforge” at the top, styled like zerohour’s: 3 rows of half-block letters with a gradient from the theme’s `accent` to `banner_end`, and a muted tagline (distro · date) under it. When the window is under 30 rows or 60 columns, it shrinks to a bold “tuxforge” at the start of the tab line.
 
 ## Data sources and permissions
 

@@ -18,6 +18,9 @@ license = "MIT"
 [dependencies]
 # One catch-all error type for application code (`anyhow::Result<T>`).
 anyhow = "1"
+# Dates and local time: the title's tagline date and the OS age. Only the local clock is
+# needed, so the default features (serde, wasm and so on) stay off.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Terminal UI toolkit: layouts, borders, gauges, charts. It re-exports crossterm
 # (`ratatui::crossterm`), which reads the keyboard and controls the terminal, so we
 # don't list crossterm separately and can never end up with two versions of it.
