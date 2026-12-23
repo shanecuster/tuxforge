@@ -47,8 +47,9 @@ pub trait Panel {
     /// The card's title, drawn in its top border.
     fn title(&self) -> &str;
 
-    /// How much room the panel wants. Called on every draw, so it may change with the data.
-    fn size(&self) -> Size {
+    /// How much room the panel wants, given the `available` area for the whole view. Called on
+    /// every draw, so it may change with the data or the window size.
+    fn size(&self, _available: Rect) -> Size {
         Size::default()
     }
 
@@ -104,7 +105,7 @@ impl Panel for Placeholder {
         self.title
     }
 
-    fn size(&self) -> Size {
+    fn size(&self, _available: Rect) -> Size {
         Size {
             height: 6,
             wide: self.wide,
@@ -132,17 +133,15 @@ impl Panel for Placeholder {
 
 /// The panels that make up `view`, in reading order.
 ///
-/// Every entry is a [`Placeholder`] for now; steps 3-7 swap each one for the real panel.
+/// Views not built yet are filled with [`Placeholder`]s; steps 4-7 swap each one for the
+/// real panel.
 pub fn for_view(view: View) -> Vec<Box<dyn Panel>> {
+    use crate::panels::overview::{SystemPanel, UsagePanel};
+
     let list: Vec<Placeholder> = match view {
-        View::Overview => vec![
-            Placeholder::new(
-                "System",
-                "Distro logo, OS, kernel, desktop, uptime and OS age.",
-                3,
-            ),
-            Placeholder::new("Usage", "Live CPU, RAM and disk gauges.", 3),
-        ],
+        View::Overview => {
+            return vec![Box::new(SystemPanel::new()), Box::new(UsagePanel::new())];
+        }
         View::Hardware => vec![
             Placeholder::wide("CPU", "Per-core usage heatmap and frequency.", 4),
             Placeholder::new("GPUs", "Every graphics card, its driver and VRAM.", 4),

@@ -25,7 +25,8 @@ Usage: tuxforge [--help | --version]
 Keys:  o h s u i (or 1-5, Tab) views   t theme   r refresh
        / search   x screenshot mode   j/k scroll   q quit
 
-Settings: ~/.config/tuxforge/tuxforge.conf";
+Settings: ~/.config/tuxforge/tuxforge.conf
+Logo art: fastfetch (MIT licence), see CREDITS.md";
 
 fn main() -> Result<()> {
     // Tiny command-line handling: only `--help` and `--version`, anything else is an error.

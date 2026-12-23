@@ -129,7 +129,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, with_name: bool) {
 /// The middle band: the current view's cards. Returns whether some are below the bottom edge.
 fn draw_body(frame: &mut Frame, area: Rect, app: &mut App) -> bool {
     // Lay out once to learn the row count, keep the scroll inside it, then lay out for real.
-    let sizes: Vec<panel::Size> = app.panels().iter().map(|p| p.size()).collect();
+    let sizes: Vec<panel::Size> = app.panels().iter().map(|p| p.size(area)).collect();
     let rows = panel::layout(&sizes, area, 0).rows;
     app.clamp_scroll(rows);
     let grid = panel::layout(&sizes, area, app.scroll());
@@ -308,6 +308,8 @@ mod tests {
         assert!(screen.contains("test-host-name"));
         // The Overview's cards are drawn.
         assert!(screen.contains("System"));
+        assert!(screen.contains("Usage"));
+        assert!(screen.contains("Kernel"));
     }
 
     #[test]
