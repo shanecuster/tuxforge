@@ -1,0 +1,24 @@
+# tuxforge: a terminal dashboard that shows everything about a Linux PC.
+#
+# One crate with two targets:
+#   src/lib.rs  -> the app's logic (views, panels, themes, settings), so tests can reach it.
+#   src/main.rs -> the `tuxforge` command: sets up the terminal and runs the loop.
+#
+# Build:  cargo build --release
+# Run:    cargo run
+# Test:   cargo test
+[package]
+name = "tuxforge"
+version = "0.1.0"
+edition = "2024"
+authors = ["Shane Custer"]
+description = "A terminal dashboard that shows everything about a Linux PC"
+license = "MIT"
+
+[dependencies]
+# One catch-all error type for application code (`anyhow::Result<T>`).
+anyhow = "1"
+# Terminal UI toolkit: layouts, borders, gauges, charts. It re-exports crossterm
+# (`ratatui::crossterm`), which reads the keyboard and controls the terminal, so we
+# don't list crossterm separately and can never end up with two versions of it.
+ratatui = "0.30"
