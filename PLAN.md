@@ -1,0 +1,93 @@
+# Tuxforge build plan
+
+Dec 23, 2026 · @Shane Custer
+
+## Goal and scope
+
+Tuxforge is a Rust and Ratatui dashboard that shows everything about a Linux PC, like fastfetch with much more depth.
+
+- **Runs on:** any Linux system. Windows and macOS are out of scope.
+- **Changes nothing:** it reports updates and firmware but never installs them.
+- **Missing data:** a panel says “not available” when a tool or sensor is absent.
+- **Look:** the theme switcher from your other apps, with Everforest as the default.
+- **Tab title:** you launch it by hand in a Ghostty tab, and it renames that tab to “tuxforge” the same way your other three apps do.
+
+## Views and controls
+
+Five views, switched the way zerohour switches between events and stats. Each view is built from self-contained panels, so a new statistic can be added later without reworking the others.
+
+| View | Shows |
+| --- | --- |
+| Overview | ASCII logo, OS, kernel, desktop, uptime, OS age, CPU, RAM and disk gauges |
+| Hardware | CPU per core, GPUs, RAM, drives with used and free space, network and IP addresses, temperatures |
+| Software | Repo, AUR, Flatpak and AppImage lists with counts and search |
+| Updates | Pending package and firmware updates, with the time last checked |
+| Insights | Most used commands, failed services, orphan packages, last restic backup, and future statistics |
+
+- **Keys:** `o` Overview, `h` Hardware, `s` Software, `u` Updates, `i` Insights (`1`–`5` and `Tab` also work), `t` theme, `r` refresh, `/` search, `x` screenshot mode, `q` quit.
+- **Visuals:** braille history graphs, a per-core heatmap, color-coded gauges and cards that reflow on small terminals.
+- **Screenshot mode:** hides IP and MAC addresses, serial numbers and the hostname.
+- **Logo:** matches the detected distro, with Tux as the fallback.
+
+## Data sources and permissions
+
+The whole app runs as a normal user and never runs `sudo`. These sources were confirmed on your machine in step 1.
+
+| Data | Source | Note |
+| --- | --- | --- |
+| CPU, RAM use, uptime, network | `sysinfo` crate, `/proc`, `/sys` |  |
+| OS and logo | `/etc/os-release` |  |
+| OS age | Creation time of `/`, or first `pacman.log` entry | Estimate |
+| RAM speed and slots | `~/.cache/tuxforge/memory.txt`, which you create once with `sudo dmidecode -t memory` | If missing, the panel shows that command. Serials hidden in screenshot mode. |
+| RAM temperatures | `spd5118` hwmon sensors | Readable without root |
+| GPUs | `/sys` (`amdgpu`, `i915`/`xe`, `nouveau`/`nvidia`), `lspci` | NVIDIA cards listed with basic info; NVML skipped in v1 |
+| Drives and health | `/sys`, mounts, UDisks2 over D-Bus | UDisks2 gives NVMe temperature, power-on hours and warnings without root. USB drives (like the RP2040 macropad) are labeled removable. |
+| Repo and AUR packages | `pacman -Q`, `pacman -Qm` | `-Qm` also lists other non-repo installs |
+| Flatpaks | `flatpak list` |  |
+| AppImages | Scan of common folders and `.desktop` files | No central registry, so some may be missed |
+| Package updates | `checkupdates`, `paru -Qua`, `flatpak remote-ls --updates` | `checkupdates` is in `pacman-contrib` |
+| Firmware | `fwupdmgr get-updates` | Only hardware its vendors support. Shows “not available” when `fwupd` is absent. |
+| Restic backups | `systemctl show` on the backup timers and services | Last run and result for each unit. Unit names set in `tuxforge.conf`, defaulting to `restic-backup` and `restic-backup-offsite`. |
+| Command counts | fish history and `~/.bash_history` | Skips leading `VAR=value` and `sudo`; counts only real commands, functions or aliases |
+
+Pacman systems come first; apt, dnf and zypper follow behind the same interface. A public IP lookup contacts an outside service, so it stays off unless you turn it on.
+
+## Build steps
+
+Each step ends with something you can run, and gets its own commit.
+
+1. Inspect your machine and the tuxwire and zerohour theme switchers, report back, then wait for your go-ahead.
+2. Build the app shell: views, panel structure, keys, themes and the tab title.
+3. Add the Overview view with the logo and live gauges.
+4. Add the Hardware view.
+5. Add the Software view.
+6. Add the Updates view, running checks in the background so the screen never freezes.
+7. Add the Insights view. The command count reads your shell history and keeps command names only, never arguments.
+8. Polish: graphs, small-terminal layouts and screenshot mode.
+9. Add apt, dnf and zypper support.
+
+**Possible later additions:** boot time, `.pacnew` files, Tailscale, Docker containers, open ports and anything else you think of.
+
+## Build rules and open questions
+
+- Comment every section of code to explain what it does.
+- Make a separate commit for each step.
+- After every commit, `cargo test`, `cargo clippy -- -D warnings` and `cargo fmt --check` pass.
+- Never merge, push, or delete branches or tags; you merge after testing.
+- Use only named tmux sessions, and close only the ones Claude created.
+- Keep hostnames, credentials and private URLs out of the repo.
+
+To settle before step 2:
+
+- [x] Theme key: a zerohour-style picker. Moving previews the theme, `Enter` saves, `Esc` cancels.
+- [x] Themes: timesink’s colour slots and its 8 themes, Everforest default. The theme code is copied in, not shared.
+- [x] Settings live in a plain `~/.config/tuxforge/tuxforge.conf` (`key = value`).
+- [x] One crate, no core/tui split.
+- [x] RAM details come from a cache file you create once; the app never runs `sudo`.
+- [x] `fwupd` will be installed, but its absence is still handled.
+- [x] NVML is skipped for v1; NVIDIA cards are still listed with basic info.
+- [x] Command counts read fish and bash history (rules in the table above).
+- [x] Restic: last run and result for both timers, with configurable unit names.
+- [x] The removable RP2040 macropad is labeled removable, not shown as a normal drive.
+- [x] Name settled: tuxforge. A PC game on GitHub shares it, with no match found on crates.io or the AUR.
+- [x] Version one adds command counts, failed services, orphan packages and last restic backup.
