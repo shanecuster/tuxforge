@@ -243,6 +243,12 @@ fn unix(text: &str) -> Option<i64> {
     text.strip_prefix('@')?.parse().ok().filter(|t| *t > 0)
 }
 
+/// When a system timer next runs, in seconds since 1970.
+pub fn next_run(timer: &str) -> Option<i64> {
+    let json = systemctl(false, &["list-timers", "--all", "--output=json", timer])?;
+    parse_timer(&json, timer).0
+}
+
 /// The timer's (next, last) runs in seconds from `list-timers --output=json`, which gives
 /// microseconds.
 fn parse_timer(json: &str, timer: &str) -> (Option<i64>, Option<i64>) {

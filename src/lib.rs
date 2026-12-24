@@ -3,14 +3,15 @@
 //! The modules, from the bottom up:
 //! - [`theme`]   colour themes (copied from timesink) and the slot names the UI paints with.
 //! - [`config`]  `~/.config/tuxforge/tuxforge.conf`: reading it and saving the theme.
-//! - [`privacy`] screenshot mode's rule for hiding hostnames, IPs, MACs and serials.
+//! - [`privacy`] screenshot mode's rule for hiding hostnames, IPs, MACs, serials and UUIDs.
 //! - [`os`]      the distro's identity from `/etc/os-release`.
 //! - [`background`] running slow work (D-Bus, lspci, free space) off the main thread.
 //! - [`mounts`]  mounted filesystems, and free space checks that can't freeze the screen.
 //! - [`hw`]      readers for the Hardware view: GPUs, memory, drives, network, sensors.
-//! - [`sw`]      readers for the Software view: pacman packages, Flatpaks, AppImages.
+//! - [`sw`]      readers for the Software view: kernel, pacman packages, Flatpaks, AppImages.
 //! - [`commands`] shell history statistics, names only by default.
 //! - [`insights`] failed units, orphans, backups, boot time and .pacnew files.
+//! - [`snapshots`] snapper snapshots, from a list you save or pacman's log.
 //! - [`updates`] pending repo, AUR, Flatpak and firmware updates (report only), cached.
 //! - [`facts`]   small system facts (kernel, uptime, install date) and number formatting.
 //! - [`logo`]    the distro logos (art from fastfetch) and picking one.
@@ -44,6 +45,7 @@ pub mod os;
 pub mod panel;
 pub mod panels;
 pub mod privacy;
+pub mod snapshots;
 pub mod sw;
 pub mod theme;
 pub mod ui;

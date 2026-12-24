@@ -150,7 +150,8 @@ pub fn default_path() -> PathBuf {
     xdg_dir("XDG_CONFIG_HOME", ".config").join("tuxforge/tuxforge.conf")
 }
 
-/// `~/.cache/tuxforge`, honouring `$XDG_CACHE_HOME`. Holds `memory.txt` (see PLAN.md).
+/// `~/.cache/tuxforge`, honouring `$XDG_CACHE_HOME`. Holds `memory.txt` and
+/// `snapshots.txt` (see PLAN.md).
 pub fn cache_dir() -> PathBuf {
     xdg_dir("XDG_CACHE_HOME", ".cache").join("tuxforge")
 }

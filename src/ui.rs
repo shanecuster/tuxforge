@@ -491,12 +491,13 @@ mod tests {
     #[test]
     fn insights_cards_have_their_own_colours_in_every_theme() {
         use crate::theme::Card;
-        // Only the four main cards: the fill graphs below them depend on the history
+        // Only the main cards: the fill graphs below them depend on the history
         // this machine has, so they may not all show.
         let insights = [
             ("Backups", Card::Backups),
             ("Failed services", Card::FailedUnits),
             ("Orphans", Card::Orphans),
+            ("Snapshots", Card::Snapshots),
         ];
         for theme in THEMES {
             let buffer = render_buffer(View::Insights, theme);

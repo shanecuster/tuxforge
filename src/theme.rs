@@ -146,6 +146,8 @@ pub enum Card {
     Backups,
     /// The Insights view's .pacnew files card (shares the Network slot).
     Pacnew,
+    /// The Insights view's Snapshots card (shares the Temperatures slot).
+    Snapshots,
     /// The Commands view's Top commands card (shares the CPU slot).
     Commands,
     /// The Commands view's Top subcommands card (shares the GPUs slot).
@@ -182,7 +184,11 @@ impl Card {
             | Card::Backups
             | Card::NewCommands => 3,
             Card::Network | Card::Largest | Card::Pending | Card::Pacnew | Card::History => 4,
-            Card::Temperatures | Card::Installs | Card::Upgrades | Card::Activity => 5,
+            Card::Temperatures
+            | Card::Installs
+            | Card::Upgrades
+            | Card::Snapshots
+            | Card::Activity => 5,
         }
     }
 

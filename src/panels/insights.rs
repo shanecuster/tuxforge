@@ -1,8 +1,9 @@
-//! The Insights view's panels: Backups, Failed services and Orphans, plus Boot time and
-//! `.pacnew` files, which fill the spare height. (Command history has its own view.)
+//! The Insights view's panels: Backups, Failed services, Orphans and Snapshots, plus Boot
+//! time and `.pacnew` files, which fill the spare height. (Command history has its own
+//! view.)
 //!
 //! Data comes from [`crate::insights`] in two background tasks shared by every card:
-//! - **slow** (the package database, boot timing, a walk of `/etc`): on the first visit,
+//! - **slow** (the package database, boot timing, a walk of `/etc`, snapshots): on the first visit,
 //!   on `r`, and every 10 minutes while the view is open;
 //! - **fast** (a few `systemctl` calls for failed units and backups): on the first visit,
 //!   on `r`, and every minute while the view is open, since a backup or a failure can
@@ -22,20 +23,21 @@ use crate::config::Config;
 use crate::facts::format_bytes;
 use crate::insights::{self, Backup, Boot, Orphan, Pacnew, Services};
 use crate::panel::{Ctx, Panel, Size, card_width};
+use crate::snapshots::{self, Saved, Snapshot, Snapshots};
 use crate::sw;
 use crate::theme::{Card, Rgb, color};
 use crate::widgets::{self, Look};
 
 use super::lists::*;
 
-/// How often the slow data (orphans, boot time, .pacnew files) is re-read while the view
+/// How often the slow data (orphans, boot time, .pacnew files, snapshots) is re-read while the view
 /// is open.
 const SLOW_EVERY: Duration = Duration::from_secs(600);
 
 /// How often failed units and backups are re-read while the view is open.
 const FAST_EVERY: Duration = Duration::from_secs(60);
 
-/// Orphans, boot time and .pacnew files: the slow part.
+/// Orphans, boot time, .pacnew files and snapshots: the slow part.
 #[derive(Debug, Default)]
 struct Slow {
     /// Orphan packages; `None` without pacman.
@@ -44,6 +46,8 @@ struct Slow {
     boot: Option<Boot>,
     /// `.pacnew` and `.pacsave` files under /etc, newest first.
     pacnew: Vec<Pacnew>,
+    /// The saved snapshot list, or what pacman's log knows.
+    snapshots: Snapshots,
 }
 
 /// Failed units and backups: the fast part.
@@ -58,7 +62,7 @@ struct Fast {
 /// The two loaders, shared by every Insights card (cloning shares the tasks).
 #[derive(Clone)]
 pub struct Loader {
-    /// Orphans, boot time and .pacnew files.
+    /// Orphans, boot time, .pacnew files and snapshots.
     slow: Task<Arc<Slow>>,
     /// Failed units and backups.
     fast: Task<Arc<Fast>>,
@@ -91,6 +95,7 @@ impl Loader {
                 orphans: insights::orphans(),
                 boot: insights::boot(),
                 pacnew: insights::pacnew(),
+                snapshots: snapshots::load(),
             })
         });
     }
@@ -449,6 +454,225 @@ impl Panel for OrphansPanel {
 }
 
 // ---------------------------------------------------------------------------------------
+// Snapshots.
+// ---------------------------------------------------------------------------------------
+
+/// Most snapshots listed without a search.
+const SNAPSHOT_ROWS: usize = 6;
+
+/// Snapper's snapshots, from the list you save, or failing that the ones pacman's log
+/// recorded being made.
+pub struct SnapshotsPanel {
+    /// The shared loader.
+    loader: Loader,
+}
+
+impl SnapshotsPanel {
+    /// A snapshots panel over `loader`.
+    pub fn new(loader: Loader) -> SnapshotsPanel {
+        SnapshotsPanel { loader }
+    }
+
+    /// The panel's text at `width` columns, as of `now` (seconds since 1970).
+    fn lines(&self, look: Look, search: &str, width: u16, now: i64) -> Vec<Line<'static>> {
+        let theme = look.theme;
+        let Some(slow) = self.loader.slow.value() else {
+            return reading(theme);
+        };
+        let s = &slow.snapshots;
+        if !s.configured && s.saved == Saved::Missing && s.logged.is_empty() {
+            return vec![muted(theme, "not available: snapper has no root config")];
+        }
+        // Text that wraps between words, for the notes.
+        let note = |text: &str, rgb: Rgb| {
+            let words = text
+                .split(' ')
+                .map(|w| vec![Span::styled(w.to_string(), Style::new().fg(color(rgb)))])
+                .collect();
+            widgets::flow(Vec::new(), words, Span::raw(" "), 0, usize::from(width))
+        };
+
+        let mut lines = Vec::new();
+        let ask = if let Saved::List(list, written) = &s.saved {
+            let important = list.iter().filter(|s| s.important).count();
+            let mut pairs = vec![(list.len().to_string(), "snapshots")];
+            if important > 0 {
+                pairs.push((important.to_string(), "★ important"));
+            }
+            lines.extend(summary(theme, &pairs, width));
+            lines.extend(note(
+                &format!(
+                    "List saved {} ago ({})",
+                    span(now - written),
+                    when(*written)
+                ),
+                theme.muted,
+            ));
+            // The log shows when snapshots have been made since the list was saved.
+            let newest = |list: &[Snapshot]| list.iter().map(|s| s.number).max().unwrap_or(0);
+            if newest(&s.logged) > newest(list) {
+                lines.extend(note(
+                    &format!("Out of date: pacman.log has #{}", newest(&s.logged)),
+                    theme.warn,
+                ));
+            }
+            lines.extend(snapshot_rows(look, list, search, width));
+            "To update the list, run:"
+        } else {
+            if s.saved == Saved::Unreadable {
+                lines.extend(note("snapshots.txt isn't a snapper list", theme.warn));
+            }
+            if s.logged.is_empty() {
+                lines.push(muted(theme, "None in pacman.log"));
+            } else {
+                lines.extend(note("From pacman.log: these may no longer exist", theme.fg));
+                lines.extend(snapshot_rows(look, &s.logged, search, width));
+            }
+            "For the full list, run:"
+        };
+
+        if let Some(limits) = &s.limits {
+            let mut parts = Vec::new();
+            if let Some(n) = &limits.numbered {
+                parts.push(format!("Keeps up to {n}"));
+            }
+            if let Some(n) = &limits.important {
+                parts.push(format!("{n} important"));
+            }
+            parts.push(format!(
+                "timeline {}",
+                if limits.timeline { "on" } else { "off" }
+            ));
+            if let Some(next) = s.next_cleanup.filter(|t| *t > now) {
+                parts.push(format!("cleanup {}", when(next)));
+            }
+            lines.extend(widgets::flow(
+                Vec::new(),
+                parts.into_iter().map(|p| vec![word(theme, p)]).collect(),
+                word(theme, " · "),
+                0,
+                usize::from(width),
+            ));
+        }
+
+        lines.push(Line::default());
+        lines.push(muted(theme, ask));
+        let mut commands = Vec::new();
+        if s.no_cache_dir {
+            commands.push("mkdir -p ~/.cache/tuxforge".to_string());
+        }
+        // Split before the `>` when it doesn't fit, as on the Memory card: with the `\` it
+        // still pastes as one command.
+        let (list, redirect) = (snapshots::LIST_COMMAND, snapshots::REDIRECT);
+        let whole = format!("{list} {redirect}");
+        if whole.len() + 2 <= usize::from(width) {
+            commands.push(whole);
+        } else {
+            commands.push(format!("{list} \\"));
+            commands.push(redirect.to_string());
+        }
+        // Indented, unless that would cut the end off in the narrowest cards.
+        let longest = commands.iter().map(String::len).max().unwrap_or(0);
+        let indent = usize::from(width).saturating_sub(longest).min(2);
+        for command in commands {
+            lines.push(Line::styled(
+                format!("{}{command}", " ".repeat(indent)),
+                Style::new().fg(color(look.card)),
+            ));
+        }
+        lines.push(muted(theme, "then press r."));
+        lines
+    }
+}
+
+/// Snapshots as rows, newest first: number, type, date and what it was for. `search`
+/// filters by number or description.
+fn snapshot_rows(look: Look, list: &[Snapshot], search: &str, width: u16) -> Vec<Line<'static>> {
+    let theme = look.theme;
+    let mut lines = Vec::new();
+    let mut found: Vec<&Snapshot> = list
+        .iter()
+        .filter(|s| {
+            search.is_empty()
+                || sw::find(&s.description, search).is_some()
+                || sw::find(&format!("#{}", s.number), search).is_some()
+        })
+        .collect();
+    found.sort_by_key(|s| std::cmp::Reverse(s.number));
+    if !search.is_empty() {
+        lines.push(matches_line(look, found.len(), search));
+    }
+    let limit = if search.is_empty() {
+        SNAPSHOT_ROWS
+    } else {
+        SEARCH_ROWS
+    };
+    let shown = &found[..found.len().min(limit)];
+    let date = |s: &Snapshot| s.taken.map_or_else(|| s.date.clone(), when);
+    // Pad each column to its widest value, so the rows line up.
+    let widest = |f: &dyn Fn(&Snapshot) -> String| {
+        shown
+            .iter()
+            .map(|s| f(s).chars().count())
+            .max()
+            .unwrap_or(0)
+    };
+    let number_width = widest(&|s| s.number.to_string());
+    let kind_width = widest(&|s| s.kind.clone());
+    let date_width = widest(&date);
+    let highlight = Style::new()
+        .fg(color(theme.bg))
+        .bg(color(look.card))
+        .add_modifier(Modifier::BOLD);
+    for s in shown {
+        let mut spans = vec![
+            bold(look.card, format!("#{:<number_width$} ", s.number)),
+            word(theme, format!("{:<kind_width$} ", s.kind)),
+            word(theme, format!("{:<date_width$} ", date(s))),
+        ];
+        if s.important {
+            spans.push(number(theme, "★ "));
+        }
+        let used: usize = spans.iter().map(Span::width).sum();
+        let text = widgets::truncate(&s.description, usize::from(width).saturating_sub(used));
+        let hit = sw::find(&text, search);
+        spans.extend(highlighted(
+            &text,
+            hit.as_ref(),
+            Style::new().fg(color(theme.fg)),
+            highlight,
+        ));
+        lines.push(Line::from(spans));
+    }
+    lines.extend(more_line(
+        theme,
+        found.len() - shown.len(),
+        !search.is_empty(),
+    ));
+    lines
+}
+
+impl Panel for SnapshotsPanel {
+    fn title(&self) -> &str {
+        "Snapshots"
+    }
+
+    fn card(&self) -> Option<Card> {
+        Some(Card::Snapshots)
+    }
+
+    fn size(&self, available: Rect, search: &str) -> Size {
+        let lines = self.lines(Look::for_measuring(), search, card_width(available), now());
+        sized(lines.len(), false)
+    }
+
+    fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
+        let lines = self.lines(ctx.look(), ctx.search, area.width, now());
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // Boot time (fill card).
 // ---------------------------------------------------------------------------------------
 
@@ -760,6 +984,7 @@ mod tests {
                         modified: now - 86_400 * 40,
                     },
                 ],
+                snapshots: snapshots(Saved::Missing),
             },
             Fast {
                 services: Some(Services {
@@ -890,6 +1115,110 @@ mod tests {
             found.contains("1 match") && !found.contains("x.pacsave"),
             "{found}"
         );
+    }
+
+    /// Eight logged snapshots (#1 to #8), the usual limits, and `saved`.
+    fn snapshots(saved: Saved) -> Snapshots {
+        Snapshots {
+            configured: true,
+            saved,
+            logged: (1..=8).map(|n| snapshot(n, "pacman -Syu")).collect(),
+            limits: Some(crate::snapshots::Limits {
+                numbered: Some("50".into()),
+                important: Some("15".into()),
+                timeline: false,
+            }),
+            next_cleanup: None,
+            no_cache_dir: false,
+        }
+    }
+
+    /// A snapshot for tests.
+    fn snapshot(number: u32, description: &str) -> Snapshot {
+        Snapshot {
+            number,
+            kind: "pre".into(),
+            date: "a date".into(),
+            description: description.into(),
+            ..Snapshot::default()
+        }
+    }
+
+    /// The Snapshots card's text for `data`.
+    fn snapshots_text(data: Snapshots, search: &str, width: u16, now: i64) -> String {
+        let slow = Slow {
+            snapshots: data,
+            ..Slow::default()
+        };
+        let panel = SnapshotsPanel::new(loaded(slow, Fast::default()));
+        text(&panel.lines(Look::for_measuring(), search, width, now))
+    }
+
+    #[test]
+    fn without_a_saved_list_the_log_is_shown_and_labelled() {
+        let t = snapshots_text(snapshots(Saved::Missing), "", 70, 0);
+        assert!(
+            t.starts_with("From pacman.log: these may no longer exist\n#8 pre a date pacman -Syu"),
+            "{t}"
+        );
+        assert!(t.contains("#3 ") && !t.contains("#2 "), "{t}");
+        assert!(t.contains("+ 2 more"), "{t}");
+        assert!(
+            t.contains("Keeps up to 50 · 15 important · timeline off"),
+            "{t}"
+        );
+        assert!(
+            t.contains("\n  sudo snapper -c root list > ~/.cache/tuxforge/snapshots.txt\n"),
+            "{t}"
+        );
+        // An empty file, as a failed sudo leaves, says so and still shows the log.
+        let t = snapshots_text(snapshots(Saved::Unreadable), "", 70, 0);
+        assert!(t.contains("isn't a snapper list\nFrom pacman.log"), "{t}");
+    }
+
+    #[test]
+    fn a_saved_list_shows_its_age_and_the_command() {
+        let now = now();
+        let mut kept = snapshot(9, "by hand");
+        kept.important = true;
+        let list = vec![snapshot(7, "pacman -S vim"), kept];
+        let data = snapshots(Saved::List(list, now - 3 * 3600));
+        let t = snapshots_text(data.clone(), "", 70, now);
+        assert!(
+            t.starts_with("2 snapshots · 1 ★ important\nList saved 3 h ago ("),
+            "{t}"
+        );
+        assert!(t.contains("#9 pre a date ★ by hand\n#7 "), "{t}");
+        assert!(t.contains("sudo snapper -c root list >"), "{t}");
+        // The log is only a fallback, and the list has everything it has.
+        assert!(!t.contains("pacman.log") && !t.contains("#8"), "{t}");
+        let t = snapshots_text(data, "vim", 70, now);
+        assert!(t.contains("1 match") && !t.contains("by hand"), "{t}");
+        // Snapshots made since the list was saved.
+        let old = snapshots(Saved::List(vec![snapshot(5, "x")], now));
+        let t = snapshots_text(old, "", 70, now);
+        assert!(t.contains("Out of date: pacman.log has #8"), "{t}");
+    }
+
+    #[test]
+    fn a_narrow_snapshots_card_splits_the_command_and_fits() {
+        let t = snapshots_text(snapshots(Saved::Missing), "", 36, 0);
+        assert!(
+            t.contains("  sudo snapper -c root list \\\n  > ~/.cache/tuxforge/snapshots.txt\n"),
+            "{t}"
+        );
+        assert!(t.lines().all(|l| l.chars().count() <= 36), "{t}");
+        // The narrowest card drops the indent rather than cutting the command.
+        let t = snapshots_text(snapshots(Saved::Missing), "", 34, 0);
+        assert!(t.contains("\n > ~/.cache/tuxforge/snapshots.txt\n"), "{t}");
+        assert!(t.lines().all(|l| l.chars().count() <= 34), "{t}");
+    }
+
+    #[test]
+    fn no_snapper_is_not_available() {
+        let t = snapshots_text(Snapshots::default(), "", 60, 0);
+        assert!(t.starts_with("not available"), "{t}");
+        assert!(!t.contains("sudo"), "{t}");
     }
 
     #[test]

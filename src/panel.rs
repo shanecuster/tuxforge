@@ -115,6 +115,7 @@ pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Pa
     };
     use crate::panels::insights::{
         BackupsPanel, BootPanel, FailedPanel, Loader as InsightsLoader, OrphansPanel, PacnewPanel,
+        SnapshotsPanel,
     };
     use crate::panels::overview::{SystemPanel, UsagePanel};
     use crate::panels::software::{
@@ -184,6 +185,7 @@ pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Pa
                 Box::new(BackupsPanel::new(loader.clone())),
                 Box::new(FailedPanel::new(loader.clone())),
                 Box::new(OrphansPanel::new(loader.clone())),
+                Box::new(SnapshotsPanel::new(loader.clone())),
                 // Fill cards: under the others, hidden first in small windows.
                 Box::new(BootPanel::new(loader.clone())),
                 Box::new(PacnewPanel::new(loader)),
