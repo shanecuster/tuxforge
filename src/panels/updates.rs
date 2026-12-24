@@ -26,7 +26,7 @@ use crate::panel::{Ctx, Panel, Size, card_width};
 use crate::sw::{self, pacman};
 use crate::theme::{Card, Rgb, Theme, color};
 use crate::updates::{self, Check, Outcome, Source, Update};
-use crate::widgets::Look;
+use crate::widgets::{Look, flow};
 
 use super::lists::*;
 use super::software::{ago, today};
@@ -406,7 +406,7 @@ impl Panel for StatusPanel {
     }
 
     fn size(&self, available: Rect, _search: &str) -> Size {
-        let lines = self.lines(Look::for_measuring(), wide_width(available));
+        let lines = self.lines(Look::for_measuring(), card_width(available));
         sized(lines.len(), true)
     }
 
@@ -457,7 +457,7 @@ impl SourcePanel {
             )];
         };
         // The heading: count or state, then when.
-        let mut head = match &check.outcome {
+        let mut head = vec![match &check.outcome {
             Outcome::Updates(list) if list.is_empty() => vec![bold(theme.ok, "Up to date")],
             Outcome::Updates(list) => vec![
                 number(theme, list.len().to_string()),
@@ -470,35 +470,29 @@ impl SourcePanel {
                     },
                 ),
             ],
-            Outcome::Unavailable(why) => vec![word(theme, format!("not available: {why}"))],
-            Outcome::Failed(why) => vec![
-                bold(theme.danger, "Check failed"),
-                word(theme, format!(": {why}")),
-            ],
-        };
-        if !matches!(check.outcome, Outcome::Unavailable(_)) {
-            head.push(word(
-                theme,
-                format!(" · checked {}", since(check.checked_at)),
-            ));
-            if running {
-                head.push(Span::styled(
-                    " · checking…",
-                    Style::new().fg(color(look.card)),
-                ));
+            Outcome::Unavailable(why) => {
+                return note(theme, &format!("not available: {why}"), width);
             }
+            Outcome::Failed(_) => vec![bold(theme.danger, "Check failed")],
+        }];
+        head.push(vec![word(
+            theme,
+            format!("checked {}", since(check.checked_at)),
+        )]);
+        if running {
+            head.push(vec![Span::styled(
+                "checking…",
+                Style::new().fg(color(look.card)),
+            )]);
         }
-        let mut lines = crate::widgets::flow(
-            Vec::new(),
-            vec![head],
-            word(theme, ""),
-            0,
-            usize::from(width),
-        );
+        let mut lines = flow(Vec::new(), head, word(theme, " · "), 0, usize::from(width));
+        // Why it failed can be a long message, so it gets lines of its own.
+        if let Outcome::Failed(why) = &check.outcome {
+            lines.extend(note(theme, why, width));
+        }
         if let Outcome::Updates(list) = &check.outcome
             && !list.is_empty()
         {
-            lines.push(Line::default());
             list_with_search(look, &mut lines, entries(list, search), search, width);
         }
         lines
@@ -517,6 +511,8 @@ fn entries(list: &[Update], search: &str) -> Vec<Entry> {
                     Some(old) => format!("{old} → {}", u.new),
                     None => format!("→ {}", u.new),
                 },
+                // Where both versions don't fit, the new one matters.
+                short: format!("→ {}", u.new),
                 dim: false,
             })
         })
@@ -540,12 +536,8 @@ impl Panel for SourcePanel {
     fn size(&self, available: Rect, search: &str) -> Size {
         // The repo list can be long, so it gets a full-width card with columns.
         let wide = self.source == Source::Repo;
-        let width = if wide {
-            wide_width(available)
-        } else {
-            card_width(available)
-        };
-        sized(self.lines(Look::for_measuring(), search, width).len(), wide)
+        let lines = self.lines(Look::for_measuring(), search, card_width(available));
+        sized(lines.len(), wide)
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
@@ -614,8 +606,8 @@ impl HistoryPanel {
 
         // The list first, so rows it doesn't need go to the chart.
         let rest = height.saturating_sub(lines.len());
-        let recent_rows = if rest >= 7 {
-            ((rest - 4) / 2).min(RECENT)
+        let recent_rows = if rest >= 8 {
+            ((rest - 5) / 2).min(RECENT)
         } else {
             0
         };
@@ -624,7 +616,7 @@ impl HistoryPanel {
         } else {
             Vec::new()
         };
-        let list_rows = if list.is_empty() { 0 } else { list.len() + 1 };
+        let list_rows = if list.is_empty() { 0 } else { list.len() + 2 };
         let chart_rows = rest.saturating_sub(1 + list_rows);
         if chart_rows > 0 {
             let (samples, _) = month_columns(&counts, usize::from(width));
@@ -643,6 +635,7 @@ impl HistoryPanel {
             lines.push(muted(theme, format!("{left}{}{right}", " ".repeat(gap))));
         }
         if !list.is_empty() {
+            lines.push(Line::default());
             lines.push(muted(theme, "Recently upgraded"));
             lines.extend(list);
         }
@@ -675,6 +668,7 @@ fn recent(
                 name: u.name.clone(),
                 hit,
                 detail: format!("{} · {}", u.new, ago(u.date, today)),
+                short: u.new.clone(),
                 dim: false,
             })
         })
@@ -783,12 +777,28 @@ mod tests {
         let aur = text(&SourcePanel::new(Source::Aur, c.clone()).lines(look, "", 40));
         assert!(aur.starts_with("Up to date"), "{aur}");
         let flatpak = text(&SourcePanel::new(Source::Flatpak, c.clone()).lines(look, "", 60));
-        assert!(flatpak.contains("Check failed: no network"), "{flatpak}");
+        assert!(
+            flatpak.contains("Check failed · checked 1 min ago\nno network"),
+            "{flatpak}"
+        );
         let firmware = text(&SourcePanel::new(Source::Firmware, c).lines(look, "", 60));
         assert!(
             firmware.contains("not available: fwupd isn't installed"),
             "{firmware}"
         );
+    }
+
+    #[test]
+    fn a_narrow_list_keeps_names_and_new_versions_whole() {
+        let look = Look::for_measuring();
+        let list = [Update {
+            name: "limine-mkinitcpio-hook".into(),
+            old: Some("1.41.1-1".into()),
+            new: "1.41.2-1".into(),
+        }];
+        let at = |width| text(&columns(look, &entries(&list, ""), width, 9).0);
+        assert_eq!(at(60), "limine-mkinitcpio-hook 1.41.1-1 → 1.41.2-1\n");
+        assert_eq!(at(36), "limine-mkinitcpio-hook → 1.41.2-1\n");
     }
 
     #[test]

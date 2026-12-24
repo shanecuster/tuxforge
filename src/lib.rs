@@ -20,7 +20,7 @@
 //! - [`widgets`] shared drawing helpers: gauges and label/value rows.
 //! - [`footer`]  the key hints line, which wraps instead of cutting labels.
 //! - [`banner`]  the big "tuxforge" title, styled like zerohour's.
-//! - [`view`]    the five views and their keys.
+//! - [`view`]    the six views and their keys.
 //! - [`panel`]   the self-contained cards views are built from, and the card grid.
 //! - [`panels`]  the real panels, one module per view.
 //! - [`app`]     the app's state and what each key does.

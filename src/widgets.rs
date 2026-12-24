@@ -215,6 +215,75 @@ pub fn gauge(
     Line::from(spans)
 }
 
+/// A [`fact`] whose value wraps between words when it is wider than the row, lined up under
+/// itself.
+pub fn fact_lines(
+    look: Look,
+    label: &str,
+    label_width: usize,
+    value: Option<&str>,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let room = usize::from(width).saturating_sub(label_width + 2);
+    let Some(value) = value.filter(|v| v.chars().count() > room) else {
+        return vec![fact(look, label, label_width, value)];
+    };
+    wrap(value, room, usize::MAX)
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            fact(
+                look,
+                if i == 0 { label } else { "" },
+                label_width,
+                Some(part),
+            )
+        })
+        .collect()
+}
+
+/// The shortest bar drawn beside a name (see [`bar_name_width`]).
+const MIN_NAMED_BAR: usize = 3;
+
+/// The name column's width in a list of "name bar value" rows `width` columns wide: the
+/// whole of the `longest` name, as long as the value and a short bar still fit.
+pub fn bar_name_width(longest: usize, value: usize, width: u16) -> usize {
+    longest.min(usize::from(width).saturating_sub(value + 2 + MIN_NAMED_BAR))
+}
+
+/// The command that saves a root-only `listing` to a file (`redirect`), ready to copy, in
+/// the card's colour. `mkdir` adds a line that makes the cache folder first.
+///
+/// When it doesn't fit on one line it splits before the `>` with a shell line continuation
+/// (`\`), so it still pastes as one command. It is indented by two columns, or by fewer
+/// where that would cut its end off.
+pub fn save_command(
+    look: Look,
+    mkdir: bool,
+    listing: &str,
+    redirect: &str,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let width = usize::from(width);
+    let mut commands = Vec::new();
+    if mkdir {
+        commands.push("mkdir -p ~/.cache/tuxforge".to_string());
+    }
+    let whole = format!("{listing} {redirect}");
+    if whole.len() <= width {
+        commands.push(whole);
+    } else {
+        commands.push(format!("{listing} \\"));
+        commands.push(redirect.to_string());
+    }
+    let longest = commands.iter().map(String::len).max().unwrap_or(0);
+    let indent = " ".repeat(width.saturating_sub(longest).min(2));
+    commands
+        .into_iter()
+        .map(|c| Line::styled(format!("{indent}{c}"), Style::new().fg(color(look.card))))
+        .collect()
+}
+
 /// A "label  value" row: the label bold in the card's colour, padded to `label_width`, then
 /// the value in normal text. A missing value reads "not available" in muted text.
 pub fn fact(look: Look, label: &str, label_width: usize, value: Option<&str>) -> Line<'static> {
@@ -277,6 +346,64 @@ pub fn flow(
     }
     lines.push(Line::from(line));
     lines
+}
+
+/// `text` split between words into lines of at most `width` characters. A word longer than a
+/// line is split. Past `max_lines` lines the rest is dropped, and the last line ends in "…".
+pub fn wrap(text: &str, width: usize, max_lines: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines: Vec<String> = vec![String::new()];
+    for word in text.split_whitespace() {
+        let mut word: Vec<char> = word.chars().collect();
+        while !word.is_empty() {
+            let line = lines.last_mut().expect("starts with one line");
+            let used = line.chars().count();
+            let gap = usize::from(used > 0);
+            if used + gap + word.len() <= width {
+                if gap > 0 {
+                    line.push(' ');
+                }
+                line.extend(word.drain(..));
+            } else if used > 0 {
+                lines.push(String::new());
+            } else {
+                line.extend(word.drain(..width));
+                lines.push(String::new());
+            }
+        }
+    }
+    // Splitting a word that ends exactly at the edge leaves an empty line behind.
+    if lines.len() > 1 && lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            let kept: String = last.chars().take(width - 1).collect();
+            *last = format!("{}…", kept.trim_end());
+        }
+    }
+    lines
+}
+
+/// `path` shortened to `max` characters by leaving out folders from the middle, so the file
+/// name always shows whole: "/etc/tpm2-tss/fapi-profiles/x.json" becomes "/etc/…/x.json".
+/// `None` when even "…/x.json" doesn't fit.
+pub fn short_path(path: &str, max: usize) -> Option<String> {
+    if path.chars().count() <= max {
+        return Some(path.to_string());
+    }
+    let (folder, file) = path.rsplit_once('/')?;
+    let folders: Vec<&str> = folder.split('/').collect();
+    (0..folders.len())
+        .rev()
+        .map(|kept| {
+            let lead: String = folders[..kept].iter().map(|f| format!("{f}/")).collect();
+            // A lone leading "/" would read as a file in the root folder.
+            let lead = if lead == "/" { "" } else { lead.as_str() };
+            format!("{lead}…/{file}")
+        })
+        .find(|p| p.chars().count() <= max)
 }
 
 /// `text` cut to `max` characters, with "…" as the last one when something was cut.
@@ -442,6 +569,48 @@ mod tests {
         );
         let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
         assert_eq!(text, ["        short", "    a-very-long-item"]);
+    }
+
+    #[test]
+    fn wrap_keeps_every_word_until_the_line_limit() {
+        assert_eq!(wrap("pacman -S one two", 10, 9), ["pacman -S", "one two"]);
+        assert_eq!(wrap("abcdefgh ij", 4, 9), ["abcd", "efgh", "ij"]);
+        assert_eq!(wrap("", 10, 9), [""]);
+        assert_eq!(wrap("aa bb cc dd", 5, 1), ["aa b…"]);
+        for width in 1..20 {
+            for line in wrap("sudo pacman -Syu some-long-package-name", width, 3) {
+                assert!(line.chars().count() <= width, "{width}: {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn short_paths_keep_the_file_name() {
+        let path = "/etc/tpm2-tss/fapi/x.json.pacnew";
+        assert_eq!(short_path(path, 40).as_deref(), Some(path));
+        assert_eq!(
+            short_path(path, 31).as_deref(),
+            Some("/etc/tpm2-tss/…/x.json.pacnew")
+        );
+        assert_eq!(
+            short_path(path, 25).as_deref(),
+            Some("/etc/…/x.json.pacnew")
+        );
+        assert_eq!(short_path(path, 16).as_deref(), Some("…/x.json.pacnew"));
+        assert_eq!(short_path(path, 10), None);
+    }
+
+    #[test]
+    fn a_long_fact_wraps_under_its_value() {
+        let lines = fact_lines(
+            look(&THEMES[0]),
+            "CPU",
+            6,
+            Some("AMD Ryzen 9 (32 threads)"),
+            24,
+        );
+        let text: Vec<String> = lines.iter().map(text).collect();
+        assert_eq!(text, ["CPU     AMD Ryzen 9 (32", "        threads)"]);
     }
 
     #[test]

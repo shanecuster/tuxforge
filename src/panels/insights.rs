@@ -22,7 +22,7 @@ use crate::background::Task;
 use crate::config::Config;
 use crate::facts::format_bytes;
 use crate::insights::{self, Backup, Boot, Orphan, Pacnew, Services};
-use crate::panel::{Ctx, Panel, Size, card_width};
+use crate::panel::{Ctx, Panel, Size, card_height, card_width};
 use crate::snapshots::{self, Saved, Snapshot, Snapshots};
 use crate::sw;
 use crate::theme::{Card, Rgb, color};
@@ -236,7 +236,7 @@ impl Panel for BackupsPanel {
     }
 
     fn size(&self, available: Rect, _search: &str) -> Size {
-        let lines = self.lines(Look::for_measuring(), wide_width(available), now());
+        let lines = self.lines(Look::for_measuring(), card_width(available), now());
         sized(lines.len(), true)
     }
 
@@ -282,7 +282,7 @@ impl FailedPanel {
             return reading(theme);
         };
         let Some(s) = fast.services.as_ref() else {
-            return vec![muted(theme, "not available: systemctl not found")];
+            return note(theme, "not available: systemctl not found", width);
         };
         let mut lines = Vec::new();
         if s.failed.is_empty() {
@@ -324,11 +324,8 @@ impl FailedPanel {
             .iter()
             .filter(|f| search.is_empty() || sw::find(&f.unit, search).is_some())
             .collect();
-        if !s.failed.is_empty() {
-            lines.push(Line::default());
-            if shown.is_empty() {
-                lines.push(matches_line(look, 0, search));
-            }
+        if !s.failed.is_empty() && shown.is_empty() {
+            lines.push(matches_line(look, 0, search));
         }
         for f in shown {
             let mut spans = vec![Span::styled(
@@ -341,14 +338,10 @@ impl FailedPanel {
                 spans.push(word(theme, " (user)"));
             }
             lines.push(Line::from(spans));
-            if !f.description.is_empty() {
-                lines.push(muted(
-                    theme,
-                    format!(
-                        "  {}",
-                        widgets::truncate(&f.description, usize::from(width).saturating_sub(2))
-                    ),
-                ));
+            for part in note(theme, &f.description, width.saturating_sub(2)) {
+                if part.width() > 0 {
+                    lines.push(muted(theme, format!("  {part}")));
+                }
             }
         }
         lines
@@ -398,7 +391,7 @@ impl OrphansPanel {
             return reading(theme);
         };
         let Some(orphans) = slow.orphans.as_ref() else {
-            return vec![muted(theme, "not available: pacman not found")];
+            return note(theme, "not available: pacman not found", width);
         };
         if orphans.is_empty() {
             return vec![
@@ -415,7 +408,6 @@ impl OrphansPanel {
             ],
             width,
         );
-        lines.push(Line::default());
         let entries = orphans
             .iter()
             .filter_map(|o| {
@@ -424,6 +416,7 @@ impl OrphansPanel {
                     name: o.name.clone(),
                     hit,
                     detail: format_bytes(o.size),
+                    short: String::new(),
                     dim: false,
                 })
             })
@@ -460,6 +453,10 @@ impl Panel for OrphansPanel {
 /// Most snapshots listed without a search.
 const SNAPSHOT_ROWS: usize = 6;
 
+/// Most lines one snapshot's description takes. snap-pac keeps them to 72 characters, which
+/// is two lines at 80 columns; only a hand-typed or logged one can be longer.
+const DESCRIPTION_LINES: usize = 4;
+
 /// Snapper's snapshots, from the list you save, or failing that the ones pacman's log
 /// recorded being made.
 pub struct SnapshotsPanel {
@@ -481,15 +478,14 @@ impl SnapshotsPanel {
         };
         let s = &slow.snapshots;
         if !s.configured && s.saved == Saved::Missing && s.logged.is_empty() {
-            return vec![muted(theme, "not available: snapper has no root config")];
+            return note(theme, "not available: snapper has no root config", width);
         }
-        // Text that wraps between words, for the notes.
+        // A note in a colour of its own.
         let note = |text: &str, rgb: Rgb| {
-            let words = text
-                .split(' ')
-                .map(|w| vec![Span::styled(w.to_string(), Style::new().fg(color(rgb)))])
-                .collect();
-            widgets::flow(Vec::new(), words, Span::raw(" "), 0, usize::from(width))
+            note(theme, text, width)
+                .into_iter()
+                .map(|l| Line::styled(l.to_string(), Style::new().fg(color(rgb))))
+                .collect::<Vec<_>>()
         };
 
         let mut lines = Vec::new();
@@ -557,36 +553,21 @@ impl SnapshotsPanel {
 
         lines.push(Line::default());
         lines.push(muted(theme, ask));
-        let mut commands = Vec::new();
-        if s.no_cache_dir {
-            commands.push("mkdir -p ~/.cache/tuxforge".to_string());
-        }
-        // Split before the `>` when it doesn't fit, as on the Memory card: with the `\` it
-        // still pastes as one command.
-        let (list, redirect) = (snapshots::LIST_COMMAND, snapshots::REDIRECT);
-        let whole = format!("{list} {redirect}");
-        if whole.len() + 2 <= usize::from(width) {
-            commands.push(whole);
-        } else {
-            commands.push(format!("{list} \\"));
-            commands.push(redirect.to_string());
-        }
-        // Indented, unless that would cut the end off in the narrowest cards.
-        let longest = commands.iter().map(String::len).max().unwrap_or(0);
-        let indent = usize::from(width).saturating_sub(longest).min(2);
-        for command in commands {
-            lines.push(Line::styled(
-                format!("{}{command}", " ".repeat(indent)),
-                Style::new().fg(color(look.card)),
-            ));
-        }
+        lines.extend(widgets::save_command(
+            look,
+            s.no_cache_dir,
+            snapshots::LIST_COMMAND,
+            snapshots::REDIRECT,
+            width,
+        ));
         lines.push(muted(theme, "then press r."));
         lines
     }
 }
 
-/// Snapshots as rows, newest first: number, type, date and what it was for. `search`
-/// filters by number or description.
+/// Snapshots as rows, newest first: number, type, date and what it was for, which is often a
+/// pacman command, so it wraps under itself rather than being cut. `search` filters by
+/// number or description.
 fn snapshot_rows(look: Look, list: &[Snapshot], search: &str, width: u16) -> Vec<Line<'static>> {
     let theme = look.theme;
     let mut lines = Vec::new();
@@ -634,15 +615,23 @@ fn snapshot_rows(look: Look, list: &[Snapshot], search: &str, width: u16) -> Vec
             spans.push(number(theme, "★ "));
         }
         let used: usize = spans.iter().map(Span::width).sum();
-        let text = widgets::truncate(&s.description, usize::from(width).saturating_sub(used));
-        let hit = sw::find(&text, search);
-        spans.extend(highlighted(
-            &text,
-            hit.as_ref(),
-            Style::new().fg(color(theme.fg)),
-            highlight,
-        ));
-        lines.push(Line::from(spans));
+        let room = usize::from(width).saturating_sub(used);
+        for (i, text) in widgets::wrap(&s.description, room, DESCRIPTION_LINES)
+            .iter()
+            .enumerate()
+        {
+            if i > 0 {
+                spans.push(Span::raw(" ".repeat(used)));
+            }
+            let hit = sw::find(text, search);
+            spans.extend(highlighted(
+                text,
+                hit.as_ref(),
+                Style::new().fg(color(theme.fg)),
+                highlight,
+            ));
+            lines.push(Line::from(std::mem::take(&mut spans)));
+        }
     }
     lines.extend(more_line(
         theme,
@@ -662,8 +651,9 @@ impl Panel for SnapshotsPanel {
     }
 
     fn size(&self, available: Rect, search: &str) -> Size {
+        // Full width, so the commands have room and the cards beside it aren't stretched.
         let lines = self.lines(Look::for_measuring(), search, card_width(available), now());
-        sized(lines.len(), false)
+        sized(lines.len(), true)
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
@@ -696,10 +686,11 @@ impl BootPanel {
             return reading(theme);
         };
         let Some(boot) = slow.boot.as_ref() else {
-            return vec![muted(
+            return note(
                 theme,
                 "not available: systemd-analyze has no boot timing",
-            )];
+                width,
+            );
         };
         let mut lines = vec![Line::from(vec![
             word(theme, "Last boot took "),
@@ -760,18 +751,19 @@ impl BootPanel {
             lines.push(muted(theme, "Slowest services to start"));
             let shown = &boot.slowest[..room.min(boot.slowest.len())];
             let top = shown[0].1.max(0.001);
-            let name_width = shown
-                .iter()
-                .map(|(n, _)| n.chars().count())
-                .max()
-                .unwrap_or(0)
-                .min(usize::from(width) / 2);
+            // The heading says they're services, so the common ".service" is left off.
+            let short = |name: &str| name.strip_suffix(".service").unwrap_or(name).to_string();
+            let longest = shown.iter().map(|(n, _)| short(n).chars().count()).max();
             let times: Vec<String> = shown.iter().map(|(_, t)| secs(*t)).collect();
             let time_width = times.iter().map(|t| t.len()).max().unwrap_or(0);
+            let name_width = widgets::bar_name_width(longest.unwrap_or(0), time_width, width);
             let bar_width = usize::from(width).saturating_sub(name_width + time_width + 2);
             for ((name, t), time) in shown.iter().zip(times) {
                 let mut spans = vec![Span::styled(
-                    format!("{:<name_width$} ", widgets::truncate(name, name_width)),
+                    format!(
+                        "{:<name_width$} ",
+                        widgets::truncate(&short(name), name_width)
+                    ),
                     Style::new().fg(color(look.card)),
                 )];
                 let bar = crate::graph::bar(theme, look.card, t / top, bar_width as u16);
@@ -815,9 +807,11 @@ impl Panel for BootPanel {
         Some(Card::Boot)
     }
 
-    fn size(&self, _available: Rect, _search: &str) -> Size {
+    fn size(&self, available: Rect, _search: &str) -> Size {
+        // At least the total, the bar and its whole legend; services as the height allows.
+        let stages = self.lines(Look::for_measuring(), card_width(available), 0);
         Size {
-            height: 6,
+            height: card_height(stages.len()).max(6),
             wide: false,
             fill: true,
         }
@@ -863,12 +857,25 @@ impl PacnewPanel {
             .filter(|f| !f.path.ends_with(".pacnew"))
             .count();
         // Unmerged config is a maintenance warning, so the count is in the warning colour.
-        let mut lines = vec![Line::from(vec![
-            bold(theme.warn, (files.len() - pacsave).to_string()),
-            word(theme, " .pacnew · "),
-            bold(theme.warn, pacsave.to_string()),
-            word(theme, " .pacsave · merge with pacdiff"),
-        ])];
+        // No .pacsave files is nothing to warn about, so a zero stays plain.
+        let count = |n: usize| {
+            if n > 0 {
+                bold(theme.warn, n.to_string())
+            } else {
+                number(theme, "0")
+            }
+        };
+        let mut lines = widgets::flow(
+            Vec::new(),
+            vec![
+                vec![count(files.len() - pacsave), word(theme, " .pacnew")],
+                vec![count(pacsave), word(theme, " .pacsave")],
+                vec![word(theme, "merge with pacdiff")],
+            ],
+            word(theme, " · "),
+            0,
+            usize::from(width),
+        );
         let shown: Vec<&Pacnew> = files
             .iter()
             .filter(|f| search.is_empty() || sw::find(&f.path, search).is_some())
@@ -887,9 +894,8 @@ impl PacnewPanel {
             .bg(color(look.card))
             .add_modifier(Modifier::BOLD);
         for f in &shown[..fits] {
-            let age = format!(" {}", when(f.modified));
-            let room = usize::from(width).saturating_sub(age.chars().count());
-            let path = widgets::truncate(&f.path, room);
+            let (path, age) = pacnew_row(&f.path, &when(f.modified), usize::from(width));
+            let gap = usize::from(width) - path.chars().count() - age.chars().count();
             let hit = sw::find(&path, search);
             let mut spans = highlighted(
                 &path,
@@ -897,12 +903,30 @@ impl PacnewPanel {
                 Style::new().fg(color(look.card)),
                 highlight,
             );
-            spans.push(word(theme, age));
+            spans.push(word(theme, format!("{}{age}", " ".repeat(gap))));
             lines.push(Line::from(spans));
         }
         lines.extend(more_line(theme, shown.len() - fits, !search.is_empty()));
         lines
     }
+}
+
+/// A file's path and date, made to fit `width` columns with a space between them. The file
+/// name matters most: folders are left out of the path first, then the time of day, then
+/// the date.
+fn pacnew_row(path: &str, date: &str, width: usize) -> (String, String) {
+    let day = match date.rsplit_once(' ') {
+        Some((day, time)) if time.contains(':') => day,
+        _ => date,
+    };
+    for date in [date, day, ""] {
+        let taken = date.chars().count() + usize::from(!date.is_empty());
+        if let Some(path) = widgets::short_path(path, width.saturating_sub(taken)) {
+            return (path, date.to_string());
+        }
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    (widgets::truncate(name, width), String::new())
 }
 
 impl Panel for PacnewPanel {
@@ -1094,10 +1118,10 @@ mod tests {
             t.contains("firmware 10.0s") && t.contains("userspace 8.0s"),
             "{t}"
         );
-        assert!(t.contains("slow.service") && t.contains("350ms"), "{t}");
+        assert!(t.contains("\nslow  █") && t.contains("350ms"), "{t}");
         // A short card drops the services, never the stages.
         let short = text(&BootPanel::new(sample(0)).lines(Look::for_measuring(), 60, 4));
-        assert!(!short.contains("slow.service"), "{short}");
+        assert!(!short.contains("Slowest"), "{short}");
         assert_eq!(secs(64.5), "1min 4.5s");
     }
 
@@ -1109,7 +1133,10 @@ mod tests {
             t.starts_with("1 .pacnew · 1 .pacsave · merge with pacdiff"),
             "{t}"
         );
-        assert!(t.contains("/etc/pacman.conf.pacnew today"), "{t}");
+        // The path on the left, the date at the right edge.
+        let row = t.lines().nth(1).unwrap();
+        assert!(row.starts_with("/etc/pacman.conf.pacnew  "), "{t}");
+        assert_eq!(row.chars().count(), 60, "{t}");
         let found = text(&panel.lines(Look::for_measuring(), "pacman", 60, 6));
         assert!(
             found.contains("1 match") && !found.contains("x.pacsave"),
@@ -1212,6 +1239,39 @@ mod tests {
         let t = snapshots_text(snapshots(Saved::Missing), "", 34, 0);
         assert!(t.contains("\n > ~/.cache/tuxforge/snapshots.txt\n"), "{t}");
         assert!(t.lines().all(|l| l.chars().count() <= 34), "{t}");
+    }
+
+    #[test]
+    fn long_pacman_commands_wrap_instead_of_being_cut() {
+        let command = "pacman -S --needed gamescope lib32-vulkan-radeon mangohud steam-native";
+        let list = Saved::List(vec![snapshot(1020, command)], 0);
+        for width in [76, 60, 50] {
+            let t = snapshots_text(snapshots(list.clone()), "", width, 0);
+            // Joined back together, the wrapped rows hold the whole command.
+            let joined = t.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(joined.contains(command), "{width}: {t}");
+            assert!(
+                t.lines().all(|l| l.chars().count() <= usize::from(width)),
+                "{width}: {t}"
+            );
+        }
+    }
+
+    #[test]
+    fn pacnew_rows_keep_the_file_name_and_drop_the_rest_first() {
+        let path = "/etc/pacman.d/cachyos-v3-mirrorlist.pacnew";
+        let row = |width| {
+            let (path, date) = pacnew_row(path, "Apr 11 18:17", width);
+            assert!(path.chars().count() + date.chars().count() <= width);
+            (path, date)
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(row(60), pair(path, "Apr 11 18:17"));
+        assert_eq!(
+            row(50),
+            pair("/etc/…/cachyos-v3-mirrorlist.pacnew", "Apr 11 18:17")
+        );
+        assert_eq!(row(36), pair("/etc/…/cachyos-v3-mirrorlist.pacnew", ""));
     }
 
     #[test]

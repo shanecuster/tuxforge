@@ -22,7 +22,7 @@ use crate::widgets::Look;
 
 /// The smallest a graph card may be: border, the label line and two rows of chart (eight
 /// steps of height). Kept small so graphs use even a few spare rows.
-const MIN_HEIGHT: u16 = 5;
+pub(super) const MIN_HEIGHT: u16 = 5;
 
 /// The lowest top of a network chart's scale, so an idle link doesn't magnify noise.
 const NET_FLOOR: f64 = 64.0 * 1024.0;
@@ -220,17 +220,36 @@ fn two_series(
         .iter()
         .filter_map(|s| s.peak(samples))
         .fold(floor, f64::max);
-    let mut spans = Vec::new();
-    for (i, s) in series.iter().enumerate() {
-        if i > 0 {
-            spans.push(muted_span(theme, "  "));
+    // Both values, in the fullest wording that fits: "read 1.2 MiB/s", then "r 1.2 MiB/s",
+    // then without the decimals.
+    let values = |short_names: bool, whole: bool| {
+        let mut spans = Vec::new();
+        for (i, s) in series.iter().enumerate() {
+            if i > 0 {
+                spans.push(muted_span(theme, "  "));
+            }
+            let name = if short_names {
+                names[i].chars().take(1).chain([' ']).collect()
+            } else {
+                names[i].to_string()
+            };
+            let mut value = rate(s.latest().unwrap_or(0.0));
+            if whole && let Some((number, unit)) = value.split_once('.') {
+                value = format!(
+                    "{number}{}",
+                    unit.trim_start_matches(|c: char| c.is_ascii_digit())
+                );
+            }
+            spans.push(Span::styled(name, Style::new().fg(color(colours[i]))));
+            spans.push(bold(theme.fg, value));
         }
-        spans.push(Span::styled(
-            names[i].to_string(),
-            Style::new().fg(color(colours[i])),
-        ));
-        spans.push(bold(theme.fg, rate(s.latest().unwrap_or(0.0))));
-    }
+        spans
+    };
+    let mut spans = [(false, false), (true, false)]
+        .into_iter()
+        .map(|(short, whole)| values(short, whole))
+        .find(|s| s.iter().map(Span::width).sum::<usize>() <= usize::from(width))
+        .unwrap_or_else(|| values(true, true));
     // The scale only when it fits; the values matter more.
     let scale = format!(" · scale {}", rate(top));
     let used: usize = spans.iter().map(Span::width).sum();
@@ -392,6 +411,25 @@ mod tests {
             "{t}"
         );
         assert_eq!(t.lines().count(), 7);
+    }
+
+    #[test]
+    fn narrow_rates_get_shorter_instead_of_cut() {
+        let history = filled(10, 484.9 * 1024.0);
+        let first = |kind, width| {
+            let lines = GraphPanel::new(kind, &history).lines(Look::for_measuring(), width, 6);
+            assert!(
+                lines[0].width() <= usize::from(width),
+                "{width}: {}",
+                lines[0]
+            );
+            lines[0].to_string()
+        };
+        assert!(first(Kind::Disk, 40).starts_with("read 484.9 KiB/s  write 484.9 KiB/s"));
+        assert_eq!(first(Kind::Disk, 30), "r 484.9 KiB/s  w 484.9 KiB/s");
+        // The narrowest graph card (30 columns) has 26 inside.
+        assert_eq!(first(Kind::Disk, 26), "r 484 KiB/s  w 484 KiB/s");
+        assert_eq!(first(Kind::Network, 26), "↓ 484 KiB/s  ↑ 484 KiB/s");
     }
 
     #[test]

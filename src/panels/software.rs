@@ -90,6 +90,7 @@ fn package_entries<'a>(list: impl Iterator<Item = &'a Package>, search: &str) ->
             name: p.name.clone(),
             hit,
             detail: p.version.clone(),
+            short: String::new(),
             dim: !p.explicit,
         })
     })
@@ -245,7 +246,7 @@ impl Panel for KernelPanel {
     }
 
     fn size(&self, available: Rect, _search: &str) -> Size {
-        let lines = self.lines(Look::for_measuring(), false, wide_width(available));
+        let lines = self.lines(Look::for_measuring(), false, card_width(available));
         sized(lines.len(), true)
     }
 
@@ -288,9 +289,10 @@ impl RepoPanel {
         let Some(packages) = software.as_ref().and_then(|s| s.packages.as_ref()) else {
             let mut lines = waiting(theme, &self.loader);
             if self.loader.task.running_for().is_none() {
-                lines.push(muted(
+                lines.extend(note(
                     theme,
                     "pacman wasn't found. apt, dnf and zypper support arrives in step 9.",
+                    width,
                 ));
             }
             return lines;
@@ -421,7 +423,7 @@ impl Panel for RepoPanel {
     }
 
     fn size(&self, available: Rect, search: &str) -> Size {
-        let lines = self.lines(Look::for_measuring(), search, wide_width(available));
+        let lines = self.lines(Look::for_measuring(), search, card_width(available));
         sized(lines.len(), true)
     }
 
@@ -473,7 +475,6 @@ impl ForeignPanel {
             lines.push(muted(theme, "None installed"));
             return lines;
         }
-        lines.push(Line::default());
         list_with_search(
             look,
             &mut lines,
@@ -532,7 +533,7 @@ impl FlatpakPanel {
             return waiting(theme, &self.loader);
         };
         let Some(flatpaks) = &software.flatpaks else {
-            return vec![muted(theme, "not available: flatpak isn't installed")];
+            return note(theme, "not available: flatpak isn't installed", width);
         };
         let size: u64 = flatpaks.apps.iter().map(|a| a.size).sum();
         let user = flatpaks
@@ -553,7 +554,6 @@ impl FlatpakPanel {
             lines.push(muted(theme, "No apps installed"));
             return lines;
         }
-        lines.push(Line::default());
         // Search by display name or app ID; the highlight shows in the name when it
         // matched there.
         let entries = flatpaks
@@ -567,6 +567,7 @@ impl FlatpakPanel {
                     name: a.name.clone(),
                     hit,
                     detail: a.version.clone(),
+                    short: String::new(),
                     dim: false,
                 })
             })
@@ -637,10 +638,9 @@ impl AppImagePanel {
             width,
         );
         if found.is_empty() {
-            lines.push(muted(theme, format!("None in {APPIMAGE_PLACES}")));
+            lines.extend(note(theme, &format!("None in {APPIMAGE_PLACES}"), width));
             return lines;
         }
-        lines.push(Line::default());
         // Detail: the version and the folder (with ~ for home, so no user name shows).
         let entries = found
             .iter()
@@ -660,6 +660,7 @@ impl AppImagePanel {
                         name: a.name.clone(),
                         hit,
                         detail,
+                        short: String::new(),
                         dim: false,
                     }
                 })
@@ -731,14 +732,10 @@ impl LargestPanel {
             return vec![matches_line(look, 0, search)];
         }
         let top = biggest[0].size.max(1) as f64;
-        let name_width = biggest
-            .iter()
-            .map(|p| p.name.chars().count())
-            .max()
-            .unwrap_or(0)
-            .min(usize::from(width) / 3);
+        let longest = biggest.iter().map(|p| p.name.chars().count()).max();
         let sizes: Vec<String> = biggest.iter().map(|p| format_bytes(p.size)).collect();
         let size_width = sizes.iter().map(String::len).max().unwrap_or(0);
+        let name_width = widgets::bar_name_width(longest.unwrap_or(0), size_width, width);
         // Name, a space, the bar, a space, the size.
         let bar_width = usize::from(width).saturating_sub(name_width + size_width + 2);
         let highlight = Style::new()
@@ -868,16 +865,16 @@ impl InstallsPanel {
         );
 
         // Split the rest: the chart and its month labels, then the recent list when there's
-        // room for at least a heading and two rows under a three-row chart.
+        // room for at least a blank line, a heading and a row under a four-row chart.
         let rest = height.saturating_sub(lines.len());
-        let recent_rows = if rest >= 3 + 1 + 3 { (rest - 4) / 2 } else { 0 }.min(RECENT);
+        let recent_rows = if rest >= 4 + 1 + 3 { (rest - 5) / 2 } else { 0 }.min(RECENT);
         // The list first, so rows it doesn't need go to the chart.
         let list = if recent_rows > 0 {
             recent(look, software, installs, search, today, recent_rows, width)
         } else {
             Vec::new()
         };
-        let list_rows = if list.is_empty() { 0 } else { list.len() + 1 };
+        let list_rows = if list.is_empty() { 0 } else { list.len() + 2 };
         let chart_rows = rest.saturating_sub(1 + list_rows);
         if chart_rows > 0 {
             // A square-root scale, so the month the system was installed (often over a
@@ -903,6 +900,7 @@ impl InstallsPanel {
         }
 
         if !list.is_empty() {
+            lines.push(Line::default());
             lines.push(muted(theme, "Recently installed"));
             lines.extend(list);
         }
@@ -983,6 +981,7 @@ fn recent(
                 name: p.name.clone(),
                 hit,
                 detail: ago(i.date, today),
+                short: String::new(),
                 dim: !p.explicit,
             })
         })

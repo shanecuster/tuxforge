@@ -76,9 +76,12 @@ pub trait Panel {
         None
     }
 
-    /// How much room the panel wants, given the `available` area for the whole view and the
-    /// `/` search text (panels with lists shrink to their matches). Called on every draw, so
-    /// it may change with the data, the search or the window size.
+    /// How much room the panel wants. `available` is as wide as the card will be (border
+    /// included) and as tall as the whole view; `search` is the `/` search text (panels with
+    /// lists shrink to their matches). Called on every draw, so it may change with the data,
+    /// the search or the window size. Whether the card is `wide` or `fill` must not depend on
+    /// the width, since those decide which row, and so which width, the card gets
+    /// (see [`measure`]).
     fn size(&self, _available: Rect, _search: &str) -> Size {
         Size::default()
     }
@@ -218,20 +221,13 @@ pub fn columns_for(width: u16) -> u16 {
     (width / MIN_CARD_WIDTH).clamp(1, MAX_COLUMNS)
 }
 
-/// About how wide a normal (not wide) card will be in a view `width` columns wide: the
-/// width split between [`columns_for`] cards. A card alone on the last row is wider, so a
-/// panel sized with this may get a spare line, never too few.
-pub fn card_width_estimate(width: u16) -> u16 {
-    width / columns_for(width)
-}
-
 /// Columns lost to a card's border (2) and padding (2).
 pub const CARD_CHROME: u16 = 4;
 
-/// About how many columns a normal (half or third width) card's contents get in a view of
-/// `available` size: the estimated card width minus its border and padding.
+/// How many columns a card's contents get when the card is as wide as `available`: its
+/// width minus its border and padding.
 pub fn card_width(available: Rect) -> u16 {
-    card_width_estimate(available.width).saturating_sub(CARD_CHROME)
+    available.width.saturating_sub(CARD_CHROME)
 }
 
 /// The height of a card showing `lines` lines.
@@ -253,21 +249,33 @@ pub struct Grid {
 /// The narrowest a fill (graph) card may be before fill cards use more rows.
 pub const MIN_FILL_WIDTH: u16 = 30;
 
-/// Places cards with the given `sizes` into `area`, skipping the first `scroll` rows of cards.
-///
-/// Cards fill a row left to right until it holds [`columns_for`] of them; a wide card always
-/// gets a row to itself. Cards in a row share its width evenly (so a lone last card spans the
-/// whole row) and the row is as tall as its tallest card. A row that only partly fits at the
-/// bottom is cut short rather than hidden.
-///
-/// Fill cards (graphs) come last, in rows of their own, and share whatever height the other
-/// cards leave, each row getting at least its cards' minimum height. Only whole fill rows
-/// are shown: when even one doesn't fit (a small window, or the view is scrolled), the
-/// graphs are hidden so the other cards keep all the room. Fill cards never count as rows
-/// to scroll to or as "more below".
-pub fn layout(sizes: &[Size], area: Rect, scroll: usize) -> Grid {
-    // Group the normal panels' indexes into rows.
-    let columns = usize::from(columns_for(area.width));
+/// The fewest rows a card cut off by the bottom edge may show: its top border, one line and
+/// its bottom border. With less room than that its row waits below the edge instead.
+pub const MIN_CUT_HEIGHT: u16 = 3;
+
+/// Asks every panel for its size at the width its card will really get. Which cards share a
+/// row depends only on `wide` and `fill`, so the panels are asked once at full width to learn
+/// those, then again for each card that turns out narrower.
+pub fn measure(panels: &[Box<dyn Panel>], area: Rect, search: &str) -> Vec<Size> {
+    let mut sizes: Vec<Size> = panels.iter().map(|p| p.size(area, search)).collect();
+    let fill: Vec<usize> = (0..sizes.len()).filter(|&i| sizes[i].fill).collect();
+    let mut rows = card_rows(&sizes, area.width);
+    if !fill.is_empty() {
+        rows.extend(fill_rows(&fill, area.width));
+    }
+    for row in rows.iter().filter(|row| row.len() > 1) {
+        for (n, &i) in row.iter().enumerate() {
+            let (_, width) = split(area.width, row.len(), n);
+            sizes[i] = panels[i].size(Rect { width, ..area }, search);
+        }
+    }
+    sizes
+}
+
+/// Groups the normal (not fill) cards into rows for a view `width` columns wide: left to
+/// right until a row holds [`columns_for`] of them, with a wide card always on its own.
+fn card_rows(sizes: &[Size], width: u16) -> Vec<Vec<usize>> {
+    let columns = usize::from(columns_for(width));
     let mut rows: Vec<Vec<usize>> = Vec::new();
     let mut current: Vec<usize> = Vec::new();
     for (i, size) in sizes.iter().enumerate().filter(|(_, s)| !s.fill) {
@@ -287,6 +295,23 @@ pub fn layout(sizes: &[Size], area: Rect, scroll: usize) -> Grid {
     if !current.is_empty() {
         rows.push(current);
     }
+    rows
+}
+
+/// Places cards with the given `sizes` into `area`, skipping the first `scroll` rows of cards.
+///
+/// Cards fill a row left to right until it holds [`columns_for`] of them; a wide card always
+/// gets a row to itself. Cards in a row share its width evenly (so a lone last card spans the
+/// whole row) and the row is as tall as its tallest card. A row that only partly fits at the
+/// bottom is cut short rather than hidden, unless less than [`MIN_CUT_HEIGHT`] would show.
+///
+/// Fill cards (graphs) come last, in rows of their own, and share whatever height the other
+/// cards leave, each row getting at least its cards' minimum height. Only whole fill rows
+/// are shown: when even one doesn't fit (a small window, or the view is scrolled), the
+/// graphs are hidden so the other cards keep all the room. Fill cards never count as rows
+/// to scroll to or as "more below".
+pub fn layout(sizes: &[Size], area: Rect, scroll: usize) -> Grid {
+    let rows = card_rows(sizes, area.width);
 
     // Stack the visible rows top to bottom.
     let mut cards = Vec::new();
@@ -302,6 +327,10 @@ pub fn layout(sizes: &[Size], area: Rect, scroll: usize) -> Grid {
         let height = wanted.min(bottom - y);
         if height < wanted {
             more_below = true;
+            // An empty box says nothing; "↓ more" in the footer says it better.
+            if height < MIN_CUT_HEIGHT && !cards.is_empty() {
+                break;
+            }
         }
         place_row(&mut cards, row, area, y, height);
         y += height;
@@ -359,17 +388,21 @@ fn fill_rows(fill: &[usize], width: u16) -> Vec<Vec<usize>> {
 /// Adds the cards of one `row` at height `y`, splitting `area`'s width evenly (the last
 /// card takes any leftover columns).
 fn place_row(cards: &mut Vec<(usize, Rect)>, row: &[usize], area: Rect, y: u16, height: u16) {
-    let count = row.len() as u16;
-    let base = area.width / count;
     for (n, &i) in row.iter().enumerate() {
-        let n = n as u16;
-        let x = area.x + base * n;
-        let width = if n + 1 == count {
-            area.right() - x
-        } else {
-            base
-        };
-        cards.push((i, Rect::new(x, y, width, height)));
+        let (offset, width) = split(area.width, row.len(), n);
+        cards.push((i, Rect::new(area.x + offset, y, width, height)));
+    }
+}
+
+/// Where the `n`th of `count` cards sharing `width` columns starts, and how wide it is.
+fn split(width: u16, count: usize, n: usize) -> (u16, u16) {
+    let (count, n) = (count as u16, n as u16);
+    let base = width / count;
+    let offset = base * n;
+    if n + 1 == count {
+        (offset, width - offset)
+    } else {
+        (offset, base)
     }
 }
 
@@ -493,6 +526,65 @@ mod tests {
         let grid = layout(&[card(5), card(5)], Rect::new(0, 0, 30, 100), 0);
         assert_eq!(grid.rows, 2);
         assert_eq!(grid.cards[1].1, Rect::new(0, 5, 30, 5));
+    }
+
+    /// A panel that records nothing but the width it was measured at, as its height.
+    struct Probe {
+        wide: bool,
+        fill: bool,
+    }
+
+    impl Panel for Probe {
+        fn title(&self) -> &str {
+            "probe"
+        }
+
+        fn size(&self, available: Rect, _search: &str) -> Size {
+            Size {
+                height: available.width,
+                wide: self.wide,
+                fill: self.fill,
+            }
+        }
+
+        fn render(&self, _: &mut Frame, _: Rect, _: &Ctx) {}
+    }
+
+    #[test]
+    fn cards_are_measured_at_the_width_they_are_drawn() {
+        let probe = |wide, fill| Box::new(Probe { wide, fill }) as Box<dyn Panel>;
+        // Every mix of rows: two then a wide one, a full row of three, a lone card, graphs.
+        let panels = vec![
+            probe(false, false),
+            probe(false, false),
+            probe(true, false),
+            probe(false, false),
+            probe(false, false),
+            probe(false, false),
+            probe(false, false),
+            probe(false, true),
+            probe(false, true),
+        ];
+        for width in [80, 120, 150] {
+            let area = Rect::new(0, 0, width, 5000);
+            let sizes = measure(&panels, area, "");
+            let grid = layout(&sizes, area, 0);
+            assert_eq!(grid.cards.len(), panels.len());
+            for (i, card) in grid.cards {
+                assert_eq!(sizes[i].height, card.width, "card {i} at {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_with_no_room_for_a_line_waits_below() {
+        // Two rows left under the first card: too few for a border and a line.
+        let grid = layout(&[card(5), card(5)], Rect::new(0, 0, 30, 7), 0);
+        assert_eq!(grid.cards.len(), 1);
+        assert!(grid.more_below);
+        // The first card always shows, however short the window.
+        let grid = layout(&[card(5)], Rect::new(0, 0, 30, 2), 0);
+        assert_eq!(grid.cards.len(), 1);
     }
 
     #[test]

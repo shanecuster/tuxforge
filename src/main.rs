@@ -22,8 +22,9 @@ tuxforge: a terminal dashboard for your Linux PC
 
 Usage: tuxforge [--help | --version]
 
-Keys:  o h s u i (or 1-5, Tab) views   t theme   r refresh
+Keys:  o h s u i c (or 1-6, Tab) views   t theme   r refresh
        / search   x screenshot mode   j/k scroll   q quit
+       f full history lines (Commands view)
 
 Settings: ~/.config/tuxforge/tuxforge.conf
 Logo art: fastfetch (MIT licence), see CREDITS.md";

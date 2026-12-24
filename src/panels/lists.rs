@@ -4,11 +4,10 @@
 
 use std::ops::Range;
 
-use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::panel::{CARD_CHROME, Size, card_height};
+use crate::panel::{Size, card_height};
 use chrono::{Local, TimeZone};
 
 use crate::theme::{Rgb, Theme, color};
@@ -33,6 +32,14 @@ pub(crate) const MIN_COLUMN: usize = 28;
 /// A muted line of text.
 pub(crate) fn muted(theme: &Theme, text: impl Into<String>) -> Line<'static> {
     Line::styled(text.into(), Style::new().fg(color(theme.muted)))
+}
+
+/// Muted text that wraps between words, for messages that may not fit a narrow card.
+pub(crate) fn note(theme: &Theme, text: &str, width: u16) -> Vec<Line<'static>> {
+    widgets::wrap(text, usize::from(width), usize::MAX)
+        .into_iter()
+        .map(|line| muted(theme, line))
+        .collect()
 }
 
 /// A number in bold normal text, for summary lines.
@@ -74,6 +81,9 @@ pub(crate) struct Entry {
     pub(crate) hit: Option<Range<usize>>,
     /// Text after the name, e.g. the version.
     pub(crate) detail: String,
+    /// What to show instead when `detail` doesn't fit, so its important part isn't the part
+    /// that gets cut: just the new version for an update. Empty = cut `detail`.
+    pub(crate) short: String,
     /// A dimmer name: installed only as a dependency.
     pub(crate) dim: bool,
 }
@@ -174,10 +184,16 @@ pub(crate) fn columns(
             spans.extend(highlighted(&name, hit, name_style(entry.dim), highlight));
             let used = name.chars().count();
             let room = column.saturating_sub(used + 1);
-            let detail = if entry.detail.is_empty() || room == 0 {
+            let fits = entry.detail.chars().count() <= room;
+            let detail = if fits || entry.short.is_empty() {
+                &entry.detail
+            } else {
+                &entry.short
+            };
+            let detail = if detail.is_empty() || room == 0 {
                 String::new()
             } else {
-                format!(" {}", widgets::truncate(&entry.detail, room))
+                format!(" {}", widgets::truncate(detail, room))
             };
             let pad = column.saturating_sub(used + detail.chars().count());
             spans.push(Span::styled(detail, detail_style));
@@ -225,11 +241,6 @@ pub(crate) fn sized(lines: usize, wide: bool) -> Size {
         height: card_height(lines),
         wide,
     }
-}
-
-/// The inside width of a wide card in `available`.
-pub(crate) fn wide_width(available: Rect) -> u16 {
-    available.width.saturating_sub(CARD_CHROME)
 }
 
 /// Adds a list to `lines`: under a match count while searching, capped, with "+ N more".

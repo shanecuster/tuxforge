@@ -35,6 +35,8 @@ use crate::privacy::{self, Private};
 use crate::theme::{Card, Theme, color};
 use crate::widgets::{self, GaugeColumns, Look};
 
+use super::lists::{bold, note, summary};
+
 /// A muted line of text.
 fn muted(theme: &Theme, text: impl Into<String>) -> Line<'static> {
     Line::styled(text.into(), Style::new().fg(color(theme.muted)))
@@ -112,10 +114,17 @@ impl CpuPanel {
         usize::from(((width + 1) / (CELL_WIDTH + 1)).max(1))
     }
 
-    /// How many of `count` cells to put on each row: as few rows as fit, with the cells
-    /// spread evenly over them (32 threads in 29 columns' room gives 16 + 16, not 29 + 3).
+    /// How many of `count` cells to put on each row: the most that fit and make a full grid
+    /// (32 threads with room for 29 give 16 + 16, and with room for 15, four rows of 8). When
+    /// that would waste over half the width, as few rows as fit, spread evenly.
     fn balanced_per_row(count: usize, width: u16) -> usize {
         let fit = Self::cells_per_row(width);
+        let full = (1..=fit.min(count))
+            .rev()
+            .find(|n| count.is_multiple_of(*n));
+        if let Some(n) = full.filter(|n| n * 2 >= fit.min(count)) {
+            return n;
+        }
         let rows = count.div_ceil(fit).max(1);
         count.div_ceil(rows).max(1)
     }
@@ -284,16 +293,24 @@ impl GpuPanel {
                 || format!("{} GPU {}", gpu.vendor, gpu.device_id),
                 |n| n.name.clone(),
             );
-            let mut spans = vec![Span::styled(
-                widgets::truncate(&title, usize::from(width)),
-                Style::new()
-                    .fg(color(look.card))
-                    .add_modifier(Modifier::BOLD),
-            )];
+            // Word by word, so a long name wraps whole in a narrow card.
+            let bold = Style::new()
+                .fg(color(look.card))
+                .add_modifier(Modifier::BOLD);
+            let mut words: Vec<Vec<Span<'static>>> = title
+                .split_whitespace()
+                .map(|w| vec![Span::styled(w.to_string(), bold)])
+                .collect();
             if let Some(maker) = name.and_then(|n| n.maker.clone()) {
-                spans.push(colored(format!("  {maker}"), theme.muted));
+                words.push(vec![colored(maker, theme.muted)]);
             }
-            lines.push(Line::from(spans));
+            lines.extend(widgets::flow(
+                Vec::new(),
+                words,
+                Span::raw(" "),
+                0,
+                usize::from(width),
+            ));
 
             // Facts: driver · slot · main display · temperature · power · clock, wrapping
             // when the card is narrow.
@@ -353,7 +370,11 @@ impl GpuPanel {
                 ));
             }
             if gpu.driver.as_deref() == Some("nvidia") {
-                lines.push(muted(theme, "Load and VRAM need NVML (planned after v1)"));
+                lines.extend(note(
+                    theme,
+                    "Load and VRAM need NVML (planned after v1)",
+                    width,
+                ));
             }
         }
         lines
@@ -417,6 +438,8 @@ pub struct MemoryPanel {
     temp_files: Vec<PathBuf>,
     /// The last module temperatures in °C.
     temps: Vec<f64>,
+    /// Whether the cache folder is missing, so the command needs a `mkdir` first.
+    no_cache_dir: bool,
 }
 
 impl MemoryPanel {
@@ -427,6 +450,7 @@ impl MemoryPanel {
             modules: None,
             temp_files: Vec::new(),
             temps: Vec::new(),
+            no_cache_dir: false,
         }
     }
 
@@ -492,14 +516,21 @@ impl MemoryPanel {
             Some(modules) => {
                 let installed: Vec<&Module> = modules.iter().filter(|m| m.size.is_some()).collect();
                 // Summary: slots used, type and speed (from the first module that says).
-                let mut summary = format!("{} of {} slots used", installed.len(), modules.len());
-                if let Some(kind) = installed.iter().find_map(|m| m.kind.clone()) {
-                    summary.push_str(&format!(" · {kind}"));
-                }
-                if let Some(speed) = installed.iter().find_map(|m| m.speed.clone()) {
-                    summary.push_str(&format!(" · {speed}"));
-                }
-                lines.push(Line::styled(summary, Style::new().fg(color(theme.fg))));
+                let slots = format!("{} of {}", installed.len(), modules.len());
+                let mut pairs = vec![(slots, "slots used")];
+                pairs.extend(
+                    installed
+                        .iter()
+                        .find_map(|m| m.kind.clone())
+                        .map(|k| (k, "")),
+                );
+                pairs.extend(
+                    installed
+                        .iter()
+                        .find_map(|m| m.speed.clone())
+                        .map(|s| (s, "")),
+                );
+                lines.extend(summary(theme, &pairs, width));
                 for m in installed {
                     // Slot name in the card colour, size bright, maker and part muted.
                     let mut maker = String::new();
@@ -507,49 +538,42 @@ impl MemoryPanel {
                         maker.push(' ');
                         maker.push_str(part);
                     }
-                    let mut spans = vec![
-                        Span::styled(
-                            format!("{:<8} ", m.locator),
-                            Style::new()
-                                .fg(color(look.card))
-                                .add_modifier(Modifier::BOLD),
-                        ),
+                    let lead = bold(look.card, format!("{:<8} ", m.locator));
+                    let indent = lead.width();
+                    let mut items = vec![vec![
                         colored(m.size.clone().unwrap_or_default(), theme.fg),
                         colored(maker, theme.muted),
-                    ];
+                    ]];
                     if let Some(serial) = &m.serial {
                         let shown = privacy::shown(serial, Private::Serial, screenshot);
-                        spans.push(colored(format!(" · S/N {shown}"), theme.muted));
+                        items.push(vec![colored(format!("S/N {shown}"), theme.muted)]);
                     }
-                    lines.push(Line::from(spans));
+                    lines.extend(widgets::flow(
+                        vec![lead],
+                        items,
+                        colored(" · ", theme.muted),
+                        indent,
+                        usize::from(width),
+                    ));
                 }
             }
             None => {
-                // The cache file is missing: show how to make it (two short commands, so
-                // they fit and can be copied whole).
+                // The cache file is missing: show how to make it.
                 lines.push(muted(theme, "For speed and slots, run once:"));
-                // Two short commands. If the second doesn't fit, it splits before the `>`
-                // with a shell line continuation (`\`), so it still pastes as one command.
-                let long = "sudo dmidecode -t memory > ~/.cache/tuxforge/memory.txt";
-                let mut commands = vec!["mkdir -p ~/.cache/tuxforge"];
-                if long.len() + 2 <= usize::from(width) {
-                    commands.push(long);
-                } else {
-                    commands.push("sudo dmidecode -t memory \\");
-                    commands.push("  > ~/.cache/tuxforge/memory.txt");
-                }
-                for cmd in commands {
-                    lines.push(Line::styled(
-                        format!("  {cmd}"),
-                        Style::new().fg(color(look.card)),
-                    ));
-                }
+                lines.extend(widgets::save_command(
+                    look,
+                    self.no_cache_dir,
+                    "sudo dmidecode -t memory",
+                    "> ~/.cache/tuxforge/memory.txt",
+                    width,
+                ));
                 lines.push(muted(theme, "then press r."));
             }
         }
 
         if !self.temps.is_empty() {
-            let mut spans = vec![colored("Module temps  ", theme.muted)];
+            lines.push(Line::default());
+            let mut spans = vec![bold(look.card, "Module temps  ")];
             for (n, c) in self.temps.iter().enumerate() {
                 if n > 0 {
                     spans.push(colored(" · ", theme.muted));
@@ -590,6 +614,7 @@ impl Panel for MemoryPanel {
 
     fn refresh(&mut self) {
         self.modules = memory::modules(&memory::cache_path());
+        self.no_cache_dir = !crate::config::cache_dir().is_dir();
         self.temp_files = sensors::ram_temp_inputs();
         self.sample();
     }
@@ -674,8 +699,15 @@ impl DrivesPanel {
             .max()
             .unwrap_or(0)
             .min(28);
-        for d in &self.drives {
-            let mut spans = vec![
+        let sizes: Vec<String> = self
+            .drives
+            .iter()
+            .map(|d| facts::format_bytes(d.size))
+            .collect();
+        let size_width = sizes.iter().map(String::len).max().unwrap_or(0);
+        let kind_width = self.drives.iter().map(|d| d.kind.len()).max().unwrap_or(0);
+        for (d, size) in self.drives.iter().zip(sizes) {
+            let lead = vec![
                 Span::styled(
                     format!("{:<name_width$}  ", d.name),
                     Style::new()
@@ -694,20 +726,28 @@ impl DrivesPanel {
                     theme.fg,
                 ),
                 Span::styled(
-                    format!("{:>9}  ", facts::format_bytes(d.size)),
+                    format!("{size:>size_width$}  "),
                     Style::new()
                         .fg(color(theme.fg))
                         .add_modifier(Modifier::BOLD),
                 ),
-                colored(format!("{:<7} ", d.kind), theme.muted),
+                colored(format!("{:<kind_width$}  ", d.kind), theme.muted),
             ];
-            if d.removable {
+            let items = if d.removable {
                 // A label, not a warning: in the card colour, never the status yellow.
-                spans.push(colored("removable", look.card));
+                vec![vec![colored("removable", look.card)]]
             } else {
-                spans.extend(self.health_spans(theme, health.as_ref(), d));
-            }
-            lines.push(Line::from(spans));
+                self.health_items(theme, health.as_ref(), d)
+            };
+            // Health that doesn't fit wraps under itself.
+            let indent = lead.iter().map(Span::width).sum();
+            lines.extend(widgets::flow(
+                lead,
+                items,
+                colored(" · ", theme.muted),
+                indent,
+                usize::from(width),
+            ));
         }
         if self.drives.is_empty() {
             lines.push(muted(theme, "No drives found"));
@@ -742,40 +782,39 @@ impl DrivesPanel {
     }
 
     /// The health part of a disk's line: temperature · hours · healthy / warnings.
-    fn health_spans(
+    fn health_items(
         &self,
         theme: &Theme,
         health: Option<&Option<HealthMap>>,
         drive: &Drive,
-    ) -> Vec<Span<'static>> {
+    ) -> Vec<Vec<Span<'static>>> {
         let map = match health {
             None if self.health.running_for().is_some() => {
-                return vec![colored("checking health…", theme.muted)];
+                return vec![vec![colored("checking health…", theme.muted)]];
             }
             Some(Some(map)) => map,
             // busctl/UDisks2 missing, or no answer yet.
-            _ => return vec![colored("health not available", theme.muted)],
+            _ => return vec![vec![colored("health not available", theme.muted)]],
         };
         let Some(h) = drives::health_of(map, drive) else {
-            return vec![colored("health not available", theme.muted)];
+            return vec![vec![colored("health not available", theme.muted)]];
         };
-        let mut spans = Vec::new();
+        let mut items = Vec::new();
         if let Some(c) = h.celsius {
-            spans.push(temperature(theme, c as f64, Some(70.0)));
-            spans.push(colored(" · ", theme.muted));
+            items.push(vec![temperature(theme, c as f64, Some(70.0))]);
         }
         if let Some(hours) = h.hours {
-            spans.push(colored(format!("{hours} h on · "), theme.muted));
+            items.push(vec![colored(format!("{hours} h on"), theme.muted)]);
         }
         if h.warnings.is_empty() {
-            spans.push(colored("healthy", theme.ok));
+            items.push(vec![colored("healthy", theme.ok)]);
         } else {
-            spans.push(colored(
+            items.push(vec![colored(
                 format!("warning: {}", h.warnings.join(", ")),
                 theme.danger,
-            ));
+            )]);
         }
-        spans
+        items
     }
 }
 
@@ -1011,10 +1050,9 @@ impl NetworkPanel {
             lines.push(muted(theme, "No network interfaces found"));
         }
 
-        // The public IP, only when turned on in the config.
         lines.push(Line::default());
         // The public IP, only when turned on in the config.
-        let lead = vec![colored("Public IP  ", theme.muted)];
+        let lead = vec![bold(look.card, "Public IP  ")];
         let items: Vec<Vec<Span<'static>>> = if !self.public_enabled {
             vec![
                 vec![colored("off", theme.muted)],
@@ -1103,7 +1141,6 @@ impl SensorsPanel {
             .map(|c| c.name.chars().count())
             .max()
             .unwrap_or(0)
-            .min(24)
             .min(width / 3);
         let indent = name_width + 2;
         let mut lines = Vec::new();
@@ -1127,16 +1164,18 @@ impl SensorsPanel {
                 items.push(vec![colored(format!("fan {rpm} rpm"), theme.muted)]);
             }
 
-            // The name, then the readings, wrapping onto indented lines when full.
-            let lead = vec![Span::styled(
-                format!(
-                    "{:<name_width$}  ",
-                    widgets::truncate(&chip.name, name_width)
-                ),
-                Style::new()
-                    .fg(color(look.card))
-                    .add_modifier(Modifier::BOLD),
-            )];
+            // The name, then the readings, wrapping onto indented lines when full. A name too
+            // long for the column still shows whole: its readings follow on the same line if
+            // they all fit, or else start on the next one, lined up with the others.
+            let name = bold(look.card, format!("{:<name_width$}  ", chip.name));
+            let readings: usize = items.iter().flatten().map(Span::width).sum::<usize>()
+                + 2 * items.len().saturating_sub(1);
+            let lead = if name.width() > indent && name.width() + readings > width {
+                lines.push(Line::from(name));
+                Vec::new()
+            } else {
+                vec![name]
+            };
             lines.extend(widgets::flow(lead, items, Span::raw("  "), indent, width));
         }
         lines
@@ -1209,6 +1248,8 @@ mod tests {
         assert_eq!(CpuPanel::balanced_per_row(32, 144), 16);
         assert_eq!(CpuPanel::balanced_per_row(32, 200), 32);
         assert_eq!(CpuPanel::balanced_per_row(8, 200), 8);
+        // An 80-column window: a full 8 x 4 grid, not 11 + 11 + 10.
+        assert_eq!(CpuPanel::balanced_per_row(32, 76), 8);
         // Room for 5 per row: 3 rows, so 4 each.
         assert_eq!(CpuPanel::balanced_per_row(12, 24), 4);
     }
@@ -1239,6 +1280,43 @@ mod tests {
             .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
             .collect();
         assert!(text.contains("fan 518 rpm"));
+    }
+
+    #[test]
+    fn long_sensor_names_are_never_cut() {
+        let chip = |name: &str, labels: &[&str]| Chip {
+            name: name.into(),
+            temps: labels
+                .iter()
+                .map(|l| sensors::Temp {
+                    label: (*l).into(),
+                    celsius: 50.0,
+                    limit: None,
+                })
+                .collect(),
+            fans: Vec::new(),
+            asleep: false,
+        };
+        let panel = SensorsPanel {
+            chips: vec![
+                chip("NVMe WD_BLACK SN850X 4000GB", &["Composite", "Sensor 1"]),
+                chip("USB controller", &["temp1"]),
+            ],
+        };
+        let lines: Vec<String> = panel
+            .lines(Look::for_measuring(), 36)
+            .iter()
+            .map(|l| l.to_string().trim_end().to_string())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "NVMe WD_BLACK SN850X 4000GB",
+                "              Composite 50°C",
+                "              Sensor 1 50°C",
+                "USB controller  50°C",
+            ]
+        );
     }
 
     #[test]

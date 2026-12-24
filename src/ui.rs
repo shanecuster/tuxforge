@@ -87,23 +87,17 @@ fn tagline(app: &App) -> String {
     format!("{} · {today}", app.os.pretty_name)
 }
 
+/// The screenshot badge, longest first: the first that fits beside the tabs is used.
+const BADGES: [&str; 3] = [" SCREENSHOT MODE ", " SCREENSHOT ", " SHOT "];
+
 /// The tab line: the view tabs, and the hostname (or the screenshot badge) on the right.
 /// `with_name` puts "tuxforge" at the start, for when the big title isn't shown.
+///
+/// Nothing may cover a tab: a hostname that doesn't fit is left out, and the badge, which
+/// must show, gets shorter and then takes the place of the "tuxforge" name.
 fn draw_header(frame: &mut Frame, area: Rect, app: &App, with_name: bool) {
     let theme = app.theme;
     let mut spans = Vec::new();
-    if with_name {
-        spans.push(Span::styled(
-            " tuxforge ",
-            Style::new()
-                .fg(color(theme.accent))
-                .add_modifier(Modifier::BOLD),
-        ));
-    } else {
-        // Line the first tab up with the cards' left border.
-        spans.push(Span::raw(" "));
-    }
-
     // One tab per view. The key letter is underlined; the current tab is filled in.
     for view in View::ALL {
         let base = if view == app.view {
@@ -122,34 +116,60 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, with_name: bool) {
         spans.push(Span::styled(first, base.add_modifier(Modifier::UNDERLINED)));
         spans.push(Span::styled(format!("{rest} "), base));
     }
-    frame.render_widget(Line::from(spans), area);
+    // What the line starts with: the name, or a space to line the first tab up with the
+    // cards' left border.
+    const NAME: &str = " tuxforge ";
+    let tabs: usize = spans.iter().map(Span::width).sum();
+    let width = usize::from(area.width);
+    let room = |start: usize| width.saturating_sub(start + tabs);
+    let start = if with_name { NAME.len() } else { 1 };
 
     // Right side: the screenshot badge replaces the hostname, so it is never on screen then.
+    let mut with_name = with_name;
     let right = if app.screenshot {
-        Span::styled(
-            " SCREENSHOT MODE ",
+        let fitting = |room: usize| BADGES.into_iter().find(|b| b.len() <= room);
+        let badge = fitting(room(start)).unwrap_or_else(|| {
+            with_name = false;
+            fitting(room(1)).unwrap_or(BADGES[2])
+        });
+        Some(Span::styled(
+            badge,
             Style::new()
                 .fg(color(theme.bg))
                 .bg(color(theme.warn))
                 .add_modifier(Modifier::BOLD),
-        )
+        ))
     } else {
         let host = app.hostname.as_deref().unwrap_or("unknown host");
         let host = privacy::shown(host, Private::Hostname, app.screenshot);
-        Span::styled(format!("{host} "), Style::new().fg(color(theme.muted)))
+        let host = Span::styled(format!("{host} "), Style::new().fg(color(theme.muted)));
+        // One more column keeps it off the last tab.
+        (host.width() < room(start)).then_some(host)
     };
-    frame.render_widget(Line::from(right).right_aligned(), area);
+    spans.insert(
+        0,
+        if with_name {
+            Span::styled(
+                NAME,
+                Style::new()
+                    .fg(color(theme.accent))
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::raw(" ")
+        },
+    );
+    frame.render_widget(Line::from(spans), area);
+    if let Some(right) = right {
+        frame.render_widget(Line::from(right).right_aligned(), area);
+    }
 }
 
 /// Lays out the current view's cards in `area`, keeping the scroll position inside the
 /// number of card rows there are.
 fn grid(app: &mut App, area: Rect) -> panel::Grid {
     // Lay out once to learn the row count, keep the scroll inside it, then lay out for real.
-    let sizes: Vec<panel::Size> = app
-        .panels()
-        .iter()
-        .map(|p| p.size(area, &app.search))
-        .collect();
+    let sizes = panel::measure(app.panels(), area, &app.search);
     let rows = panel::layout(&sizes, area, 0).rows;
     app.clamp_scroll(rows);
     panel::layout(&sizes, area, app.scroll())
@@ -331,6 +351,25 @@ mod tests {
     }
 
     #[test]
+    fn nothing_covers_a_tab() {
+        // 80 columns with the one-line title is the tightest supported window.
+        for (w, h) in [(80, 24), (80, 50), (120, 24), (150, 45)] {
+            for screenshot in [false, true] {
+                let mut app = app();
+                app.screenshot = screenshot;
+                let screen = render(&mut app, w, h);
+                for view in View::ALL {
+                    assert!(screen.contains(view.title()), "{view:?} at {w}x{h}");
+                }
+                assert_eq!(
+                    screen.contains(" SCREENSHOT") || screen.contains(" SHOT "),
+                    screenshot
+                );
+            }
+        }
+    }
+
+    #[test]
     fn picker_lists_every_theme() {
         let mut app = app();
         app.mode = Mode::ThemePicker {
@@ -484,6 +523,26 @@ mod tests {
                 .count();
             if crate::updates::reboot_needed().is_none() {
                 assert_eq!(status, 0, "{}", theme.name);
+            }
+        }
+    }
+
+    #[test]
+    fn no_two_cards_on_a_view_share_a_colour() {
+        use crate::theme::Card;
+        let config = Config::default();
+        let history = crate::history::History::shared();
+        for theme in THEMES {
+            for view in View::ALL {
+                let mut seen: Vec<(crate::theme::Rgb, Card)> = Vec::new();
+                for panel in panel::for_view(view, &config, &history) {
+                    let card = panel.card().expect("every card has a colour");
+                    let rgb = theme.card(card);
+                    // A Hardware graph has its card's colour on purpose; nothing else may.
+                    let twin = seen.iter().any(|(c, other)| *c == rgb && *other != card);
+                    assert!(!twin, "{}: {view:?} {}", theme.name, panel.title());
+                    seen.push((rgb, card));
+                }
             }
         }
     }

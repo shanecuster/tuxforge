@@ -123,11 +123,11 @@ impl Loader {
 }
 
 /// What a card shows before the statistics are read, or when there's no history.
-fn no_stats(look: Look, loader: &Loader) -> Vec<Line<'static>> {
+fn no_stats(look: Look, loader: &Loader, width: u16) -> Vec<Line<'static>> {
     if loader.stats.running_for().is_some() {
         reading(look.theme)
     } else {
-        vec![muted(look.theme, "not available: no fish or bash history")]
+        note(look.theme, "not available: no fish or bash history", width)
     }
 }
 
@@ -158,7 +158,7 @@ impl HistoryPanel {
     fn lines(&self, look: Look, search: &str, width: u16, full: bool) -> Vec<Line<'static>> {
         let theme = look.theme;
         let Some(stats) = stats_of(&self.loader) else {
-            return no_stats(look, &self.loader);
+            return no_stats(look, &self.loader, width);
         };
         let searching = !search.is_empty();
         let max_rows = if searching { SEARCH_ROWS } else { ROWS };
@@ -262,7 +262,7 @@ impl Panel for HistoryPanel {
 
     fn size(&self, available: Rect, search: &str) -> Size {
         // Measured as names only; full lines take exactly the same number of rows.
-        let lines = self.lines(Look::for_measuring(), search, wide_width(available), false);
+        let lines = self.lines(Look::for_measuring(), search, card_width(available), false);
         sized(lines.len(), true)
     }
 
@@ -307,13 +307,9 @@ fn ranked_bars(
         return vec![matches_line(look, 0, search)];
     }
     let most = top[0].1.max(1) as f64;
-    let name_width = top
-        .iter()
-        .map(|(n, _)| n.chars().count())
-        .max()
-        .unwrap_or(0)
-        .min(usize::from(width) / 2);
+    let longest = top.iter().map(|(n, _)| n.chars().count()).max();
     let count_width = top[0].1.to_string().len();
+    let name_width = widgets::bar_name_width(longest.unwrap_or(0), count_width + 5, width);
     // Name, a space, the bar, a space, the count, the share (" 21%").
     let bar_width = usize::from(width).saturating_sub(name_width + count_width + 7);
     let highlight = Style::new()
@@ -358,7 +354,7 @@ impl TopPanel {
     /// The panel's text at `width` columns.
     fn lines(&self, look: Look, search: &str, width: u16) -> Vec<Line<'static>> {
         let Some(s) = stats_of(&self.loader) else {
-            return no_stats(look, &self.loader);
+            return no_stats(look, &self.loader, width);
         };
         let mut lines = summary(
             look.theme,
@@ -409,13 +405,14 @@ impl SubcommandsPanel {
     /// The panel's text at `width` columns.
     fn lines(&self, look: Look, search: &str, width: u16) -> Vec<Line<'static>> {
         let Some(s) = stats_of(&self.loader) else {
-            return no_stats(look, &self.loader);
+            return no_stats(look, &self.loader, width);
         };
         if s.subcommands.is_empty() {
-            return vec![muted(
+            return note(
                 look.theme,
                 "No git, cargo, systemctl... subcommands yet",
-            )];
+                width,
+            );
         }
         let total: usize = s.subcommands.iter().map(|(_, n)| n).sum();
         let mut lines = summary(
@@ -471,7 +468,7 @@ impl AliasPanel {
     fn lines(&self, look: Look, search: &str, width: u16) -> Vec<Line<'static>> {
         let theme = look.theme;
         let Some(s) = stats_of(&self.loader) else {
-            return no_stats(look, &self.loader);
+            return no_stats(look, &self.loader, width);
         };
         let shown: Vec<_> = s
             .suggestions
@@ -483,7 +480,7 @@ impl AliasPanel {
             })
             .collect();
         if s.suggestions.is_empty() {
-            return vec![muted(theme, "Nothing typed often enough to need an alias")];
+            return note(theme, "Nothing typed often enough to need an alias", width);
         }
         if shown.is_empty() {
             return vec![matches_line(look, 0, search)];
@@ -494,25 +491,35 @@ impl AliasPanel {
             .map(|g| g.expands.chars().count())
             .max()
             .unwrap_or(0);
+        let uses_width = shown
+            .iter()
+            .map(|g| g.uses.to_string().len())
+            .max()
+            .unwrap_or(0);
+        let keys_width = shown.iter().map(|g| keys(g.saves).len()).max().unwrap_or(0);
+        // The fullest wording that fits every row: "112× · saves 1.0k keys", then without
+        // "saves", then only how often it's typed.
+        let named = alias_width + 3 + expand_width + 2 + uses_width + 1;
+        let width_left = usize::from(width).saturating_sub(named);
+        let joiner = [" · saves ", " · "]
+            .into_iter()
+            .find(|j| j.chars().count() + keys_width <= width_left);
         let mut lines = Vec::new();
         for g in &shown {
-            let spans = vec![
+            let mut spans = vec![
                 bold(look.card, format!("{:<alias_width$}", g.alias)),
                 word(theme, " → "),
                 Span::styled(
                     format!("{:<expand_width$}", g.expands),
                     Style::new().fg(color(theme.fg)),
                 ),
-                word(theme, format!("  {}× · saves ", g.uses)),
-                number(theme, keys(g.saves)),
+                word(theme, format!("  {:>uses_width$}×", g.uses)),
             ];
-            lines.extend(widgets::flow(
-                Vec::new(),
-                vec![spans],
-                word(theme, ""),
-                0,
-                usize::from(width),
-            ));
+            if let Some(joiner) = joiner {
+                spans.push(word(theme, joiner));
+                spans.push(number(theme, keys(g.saves)));
+            }
+            lines.push(Line::from(spans));
         }
         // How to add the top one, in fish's syntax (abbreviations show the full command
         // in history, so the counts stay right).
@@ -578,7 +585,7 @@ impl NewPanel {
     fn lines(&self, look: Look, search: &str, width: u16) -> Vec<Line<'static>> {
         let theme = look.theme;
         let Some(s) = stats_of(&self.loader) else {
-            return no_stats(look, &self.loader);
+            return no_stats(look, &self.loader, width);
         };
         if s.new.is_empty() {
             return vec![muted(theme, "No new commands in the last 7 days")];
@@ -596,9 +603,7 @@ impl NewPanel {
                 let mut spans = highlighted(
                     &n.name,
                     hit.as_ref(),
-                    Style::new()
-                        .fg(color(look.card))
-                        .add_modifier(Modifier::BOLD),
+                    Style::new().fg(color(look.card)),
                     highlight,
                 );
                 spans.push(word(
@@ -637,7 +642,7 @@ impl Panel for NewPanel {
     }
 
     fn size(&self, available: Rect, search: &str) -> Size {
-        let lines = self.lines(Look::for_measuring(), search, wide_width(available));
+        let lines = self.lines(Look::for_measuring(), search, card_width(available));
         sized(lines.len(), true)
     }
 
@@ -787,7 +792,10 @@ impl Panel for ActivityPanel {
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
         let look = ctx.look();
         let Some(s) = stats_of(&self.loader) else {
-            frame.render_widget(Paragraph::new(no_stats(look, &self.loader)), area);
+            frame.render_widget(
+                Paragraph::new(no_stats(look, &self.loader, area.width)),
+                area,
+            );
             return;
         };
         let today = commands::today_number();
@@ -933,6 +941,14 @@ mod tests {
             "{alias}"
         );
         assert!(alias.contains("fish: abbr -a gst 'git status'"), "{alias}");
+        // A narrow card shortens the wording instead of cutting the number off.
+        let alias = text(&AliasPanel::new(loader.clone()).lines(look, "", 32));
+        assert!(
+            alias.contains("gst → git status  40× · 280 keys\n"),
+            "{alias}"
+        );
+        let alias = text(&AliasPanel::new(loader.clone()).lines(look, "", 24));
+        assert!(alias.contains("gst → git status  40×\n"), "{alias}");
         let new = text(&NewPanel::new(loader).lines(look, "", 80));
         assert!(new.contains("zoxide 3× · first today"), "{new}");
         assert_eq!(keys(2250), "2.2k keys");

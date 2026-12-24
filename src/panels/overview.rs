@@ -36,9 +36,10 @@ const LOGO_GAP: u16 = 3;
 /// The fewest columns the facts need beside a logo; narrower than this, the logo is dropped.
 const MIN_FACTS_WIDTH: u16 = 32;
 
-/// Rows the large logo leaves for the Usage card below it. The large logo is only used if
-/// the window is tall enough to show both, so the gauges are never pushed off screen.
-const ROOM_FOR_USAGE: u16 = 8;
+/// Rows the large logo leaves for the cards below it: Usage (8) and a row of graphs (5). The
+/// large logo is only used if the window is tall enough to show them all, so it never
+/// pushes the gauges or the graphs off screen.
+const ROOM_BELOW: u16 = 8 + super::graphs::MIN_HEIGHT;
 
 /// The distro logo and the facts about the OS.
 pub struct SystemPanel {
@@ -93,6 +94,18 @@ impl SystemPanel {
         }
     }
 
+    /// The facts as lines `width` columns wide, long ones wrapped under themselves.
+    fn lines(&self, look: Look, width: u16) -> Vec<Line<'static>> {
+        let label_width = FACT_LABELS.iter().map(|l| l.len()).max().unwrap_or(0);
+        FACT_LABELS
+            .iter()
+            .zip(&self.facts())
+            .flat_map(|(label, value)| {
+                widgets::fact_lines(look, label, label_width, value.as_deref(), width)
+            })
+            .collect()
+    }
+
     /// The facts as (label, value) pairs, in [`FACT_LABELS`] order.
     fn facts(&self) -> [Option<String>; 6] {
         let age = self.installed.map(|i| {
@@ -131,18 +144,19 @@ impl Panel for SystemPanel {
         Some(Card::Gpus)
     }
 
-    /// Full width. As tall as the large logo when the window has room for it and the Usage
-    /// card, else as tall as the small logo, else just the facts.
+    /// Full width. As tall as the large logo when the window has room for it and the cards
+    /// below, else as tall as the small logo, else just the facts.
     fn size(&self, available: Rect, _search: &str) -> Size {
         // Inside the border (2) and the padding (1 each side).
         let inner_width = available.width.saturating_sub(4);
-        let facts = FACT_LABELS.len() as u16;
-        let large_room = self.large.height() + 2 + ROOM_FOR_USAGE;
+        let large_room = self.large.height() + 2 + ROOM_BELOW;
         let art = if available.height >= large_room {
             self.art_for(inner_width, self.large.height())
         } else {
             self.art_for(inner_width, self.small.height())
         };
+        let facts_width = art.map_or(inner_width, |a| inner_width - a.width - LOGO_GAP);
+        let facts = self.lines(Look::for_measuring(), facts_width).len() as u16;
         let rows = art.map_or(facts, |a| a.height().max(facts));
         Size {
             height: rows + 2,
@@ -165,8 +179,6 @@ impl Panel for SystemPanel {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
-        let theme = ctx.theme;
-
         // Split off the logo column, if one fits.
         let art = self.art_for(area.width, area.height);
         let facts_area = match art {
@@ -180,7 +192,7 @@ impl Panel for SystemPanel {
                 // Centre the logo vertically in its column.
                 let top = logo_area.y + (logo_area.height.saturating_sub(art.height())) / 2;
                 let logo_area = Rect::new(logo_area.x, top, logo_area.width, art.height());
-                let colors = (self.logo.colors)(theme);
+                let colors = (self.logo.colors)(ctx.theme);
                 frame.render_widget(Paragraph::new(art.to_lines(colors)), logo_area);
                 rest
             }
@@ -188,13 +200,7 @@ impl Panel for SystemPanel {
         };
 
         // The facts, centred vertically beside the logo.
-        let label_width = FACT_LABELS.iter().map(|l| l.len()).max().unwrap_or(0);
-        let values = self.facts();
-        let lines: Vec<_> = FACT_LABELS
-            .iter()
-            .zip(values.iter())
-            .map(|(label, value)| widgets::fact(ctx.look(), label, label_width, value.as_deref()))
-            .collect();
+        let lines = self.lines(ctx.look(), facts_area.width);
         let rows = lines.len() as u16;
         let top = facts_area.y + facts_area.height.saturating_sub(rows) / 2;
         let facts_area = Rect::new(
