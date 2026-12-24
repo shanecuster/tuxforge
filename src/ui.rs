@@ -192,6 +192,7 @@ fn draw_body(frame: &mut Frame, area: Rect, app: &mut App) -> bool {
             theme,
             screenshot: app.screenshot,
             search: &app.search,
+            full_lines: app.show_full_lines(),
             card,
         };
         panel.render(frame, inner, &ctx);
@@ -346,8 +347,8 @@ mod tests {
     fn narrow_footer_wraps_and_keeps_every_label() {
         let screen = render(&mut app(), 70, 20);
         let rows: Vec<&str> = screen.lines().collect();
-        let footer = rows[rows.len() - 2..].join("\n");
-        assert!(footer.contains("i insights"), "{footer}");
+        let footer = rows[rows.len() - 3..].join("\n");
+        assert!(footer.contains("c commands"), "{footer}");
         assert!(footer.contains("q quit"), "{footer}");
         // 20 rows can't hold both Overview cards, so "more" shows, on its own terms.
         assert!(footer.contains("↓ more (j/k)"), "{footer}");
@@ -490,7 +491,6 @@ mod tests {
         // this machine has, so they may not all show.
         let insights = [
             ("Backups", Card::Backups),
-            ("Top commands", Card::Commands),
             ("Failed services", Card::FailedUnits),
             ("Orphans", Card::Orphans),
         ];
@@ -498,6 +498,28 @@ mod tests {
             let buffer = render_buffer(View::Insights, theme);
             let mut seen = Vec::new();
             for (title, card) in insights {
+                let bg = title_background(&buffer, title);
+                assert_eq!(bg, Some(color(theme.card(card))), "{}: {title}", theme.name);
+                assert!(!seen.contains(&bg), "{}: {title}", theme.name);
+                seen.push(bg);
+            }
+        }
+    }
+
+    #[test]
+    fn commands_cards_have_their_own_colours_in_every_theme() {
+        use crate::theme::Card;
+        let cards = [
+            ("Recent history", Card::History),
+            ("Top commands", Card::Commands),
+            ("Top subcommands", Card::Subcommands),
+            ("Alias suggestions", Card::Aliases),
+            ("New this week", Card::NewCommands),
+        ];
+        for theme in THEMES {
+            let buffer = render_buffer(View::Commands, theme);
+            let mut seen = Vec::new();
+            for (title, card) in cards {
                 let bg = title_background(&buffer, title);
                 assert_eq!(bg, Some(color(theme.card(card))), "{}: {title}", theme.name);
                 assert!(!seen.contains(&bg), "{}: {title}", theme.name);

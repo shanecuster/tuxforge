@@ -1,295 +1,13 @@
-//! Readers for the Insights view: most used commands, failed services, orphan packages
-//! and the last restic backups.
+//! Readers for the Insights view: failed services, orphan packages, the last restic
+//! backups, boot time and `.pacnew` / `.pacsave` files.
 //!
-//! **Command counts keep command names only, never arguments.** History lines are split
-//! into commands (at unquoted `|`, `;`, `&&`, `||`, `&`), and of each command only its first
-//! word is kept, after skipping leading `VAR=value` assignments and `sudo` (with its
-//! options). Shell connectors and wrappers (`and`, `or`, `not`, `time`, `command`, `exec`,
-//! `nohup`, `env`) are skipped the same way, so `time make` counts `make`. A name counts
-//! only if it is a real command: an executable on `PATH`, a fish function or builtin, a
-//! bash builtin, or an alias from `~/.bashrc` / `~/.bash_aliases`. Typos and paths
-//! (`./build.sh`) don't count. Nothing else from the history is kept.
-//!
-//! Sources: `~/.local/share/fish/fish_history` (with times, so activity per day and hour)
-//! and `~/.bash_history` (times only when bash wrote `#<seconds>` lines).
+//! (Command history moved to [`crate::commands`] with the Commands view.)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use chrono::{Local, TimeZone, Timelike};
 use serde_json::Value;
-
-/// One history entry: the command line and when it ran (seconds since 1970), if known.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Entry {
-    /// The whole command line. Only its command names are ever used.
-    pub line: String,
-    /// When it ran.
-    pub when: Option<i64>,
-}
-
-/// What the command counts found. Only names and numbers: no arguments.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Commands {
-    /// Every counted command and how often, most used first (ties by name).
-    pub top: Vec<(String, usize)>,
-    /// All counted commands.
-    pub total: usize,
-    /// Commands per day: (days since 1970 in local time, count), oldest first.
-    pub per_day: Vec<(i64, usize)>,
-    /// Commands per hour of the day (local time), 0-23.
-    pub per_hour: [usize; 24],
-    /// Which histories were read ("fish", "bash").
-    pub sources: Vec<&'static str>,
-}
-
-/// Reads the fish and bash histories and counts commands. `None` when neither exists.
-pub fn commands() -> Option<Commands> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    let mut entries = Vec::new();
-    let mut sources = Vec::new();
-    let fish = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local/share"))
-        .join("fish/fish_history");
-    if let Ok(text) = std::fs::read(&fish) {
-        entries.extend(parse_fish(&String::from_utf8_lossy(&text)));
-        sources.push("fish");
-    }
-    if let Ok(text) = std::fs::read(home.join(".bash_history")) {
-        entries.extend(parse_bash(&String::from_utf8_lossy(&text)));
-        sources.push("bash");
-    }
-    if sources.is_empty() {
-        return None;
-    }
-    let known = known_names(&home);
-    let mut counts = count(&entries, &|name: &str| known.contains(name));
-    counts.sources = sources;
-    Some(counts)
-}
-
-/// Parses fish's history: YAML-like `- cmd: <line>` entries, each followed by
-/// `  when: <seconds>`.
-pub fn parse_fish(text: &str) -> Vec<Entry> {
-    let mut entries: Vec<Entry> = Vec::new();
-    for line in text.lines() {
-        if let Some(cmd) = line.strip_prefix("- cmd: ") {
-            entries.push(Entry {
-                line: cmd.to_string(),
-                when: None,
-            });
-        } else if let Some(when) = line.strip_prefix("  when: ")
-            && let Some(last) = entries.last_mut()
-        {
-            last.when = when.trim().parse().ok();
-        }
-    }
-    entries
-}
-
-/// Parses `~/.bash_history`: one command per line, optionally preceded by a `#<seconds>`
-/// line (when `HISTTIMEFORMAT` is set).
-pub fn parse_bash(text: &str) -> Vec<Entry> {
-    let mut entries = Vec::new();
-    let mut when = None;
-    for line in text.lines() {
-        if let Some(stamp) = line.strip_prefix('#')
-            && let Ok(secs) = stamp.trim().parse::<i64>()
-        {
-            when = Some(secs);
-            continue;
-        }
-        if !line.trim().is_empty() {
-            entries.push(Entry {
-                line: line.to_string(),
-                when: when.take(),
-            });
-        }
-    }
-    entries
-}
-
-/// Counts the command names in `entries` that `is_known` accepts.
-pub fn count(entries: &[Entry], is_known: &dyn Fn(&str) -> bool) -> Commands {
-    let mut by_name: HashMap<String, usize> = HashMap::new();
-    let mut per_day: HashMap<i64, usize> = HashMap::new();
-    let mut per_hour = [0usize; 24];
-    let mut total = 0;
-    for entry in entries {
-        let names: Vec<&str> = command_names(&entry.line)
-            .into_iter()
-            .filter(|n| is_known(n))
-            .collect();
-        if names.is_empty() {
-            continue;
-        }
-        let local = entry
-            .when
-            .and_then(|secs| Local.timestamp_opt(secs, 0).single());
-        for name in names {
-            *by_name.entry(name.to_string()).or_default() += 1;
-            total += 1;
-            if let Some(t) = local {
-                let day = t.date_naive().signed_duration_since(epoch()).num_days();
-                *per_day.entry(day).or_default() += 1;
-                per_hour[t.hour() as usize] += 1;
-            }
-        }
-    }
-    let mut top: Vec<(String, usize)> = by_name.into_iter().collect();
-    top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let mut per_day: Vec<(i64, usize)> = per_day.into_iter().collect();
-    per_day.sort();
-    Commands {
-        top,
-        total,
-        per_day,
-        per_hour,
-        sources: Vec::new(),
-    }
-}
-
-/// 1970-01-01, the day numbers' zero.
-fn epoch() -> chrono::NaiveDate {
-    chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap_or_default()
-}
-
-/// Today as a day number (days since 1970, local time).
-pub fn today_number() -> i64 {
-    Local::now()
-        .date_naive()
-        .signed_duration_since(epoch())
-        .num_days()
-}
-
-/// Words that start a command but aren't the command: connectors and wrappers.
-const PREFIXES: &[&str] = &[
-    "sudo", "doas", "and", "or", "not", "time", "command", "builtin", "exec", "nohup", "env", "!",
-];
-
-/// The command names in one history line: the first real word of each command in it.
-pub fn command_names(line: &str) -> Vec<&str> {
-    split_commands(line)
-        .into_iter()
-        .filter_map(|segment| {
-            let mut words = segment.split_whitespace();
-            let mut after_prefix = false;
-            for word in words.by_ref() {
-                // Options of a prefix (`sudo -E`), and leading `VAR=value` assignments.
-                if after_prefix && word.starts_with('-') {
-                    continue;
-                }
-                if is_assignment(word) {
-                    continue;
-                }
-                if PREFIXES.contains(&word) {
-                    after_prefix = true;
-                    continue;
-                }
-                let name = word.trim_matches(|c| c == '"' || c == '\'');
-                // Paths and empty words aren't command names.
-                return (!name.is_empty() && !name.contains('/')).then_some(name);
-            }
-            None
-        })
-        .collect()
-}
-
-/// Whether `word` is a `NAME=value` assignment.
-fn is_assignment(word: &str) -> bool {
-    word.split_once('=').is_some_and(|(name, _)| {
-        !name.is_empty()
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            && !name.starts_with(|c: char| c.is_ascii_digit())
-    })
-}
-
-/// Splits a command line at unquoted `|`, `;`, `&` (which also covers `&&` and `||`),
-/// ignoring them inside single or double quotes and after a backslash.
-fn split_commands(line: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for (i, c) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match (quote, c) {
-            (_, '\\') => escaped = true,
-            (None, '\'' | '"') => quote = Some(c),
-            (Some(q), _) if c == q => quote = None,
-            (None, '|' | ';' | '&') => {
-                parts.push(&line[start..i]);
-                start = i + c.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    parts.push(&line[start..]);
-    parts.into_iter().filter(|p| !p.trim().is_empty()).collect()
-}
-
-/// Every name that counts as a real command: executables on PATH, fish functions and
-/// builtins, bash builtins and bash aliases.
-fn known_names(home: &Path) -> HashSet<String> {
-    let mut names: HashSet<String> = BASH_BUILTINS.iter().map(|s| s.to_string()).collect();
-    // Executables on PATH.
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                names.extend(
-                    entries
-                        .flatten()
-                        .map(|e| e.file_name().to_string_lossy().into_owned()),
-                );
-            }
-        }
-    }
-    // fish functions (including autoloaded ones and `alias` definitions) and builtins.
-    if let Ok(out) = Command::new("fish")
-        .args(["-c", "functions -an; builtin -n"])
-        .stdin(Stdio::null())
-        .output()
-    {
-        names.extend(
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty()),
-        );
-    }
-    // bash aliases: `alias name=...` lines.
-    for file in [".bashrc", ".bash_aliases"] {
-        if let Ok(text) = std::fs::read_to_string(home.join(file)) {
-            names.extend(parse_aliases(&text));
-        }
-    }
-    names
-}
-
-/// The names from `alias name=...` lines.
-fn parse_aliases(text: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|l| l.trim().strip_prefix("alias "))
-        .filter_map(|rest| rest.split_once('='))
-        .map(|(name, _)| name.trim().to_string())
-        .filter(|n| !n.is_empty() && !n.starts_with('-'))
-        .collect()
-}
-
-/// bash's builtins, which are commands without being files.
-const BASH_BUILTINS: &[&str] = &[
-    "alias", "bg", "bind", "break", "builtin", "caller", "cd", "command", "compgen", "complete",
-    "continue", "declare", "dirs", "disown", "echo", "enable", "eval", "exec", "exit", "export",
-    "fc", "fg", "getopts", "hash", "help", "history", "jobs", "kill", "let", "local", "logout",
-    "popd", "printf", "pushd", "pwd", "read", "readonly", "return", "set", "shift", "shopt",
-    "source", "suspend", "test", "times", "trap", "type", "typeset", "ulimit", "umask", "unalias",
-    "unset", "wait",
-];
 
 // ---------------------------------------------------------------------------------------
 // Failed services.
@@ -584,68 +302,202 @@ fn parse_journal(text: &str) -> Option<(i64, bool)> {
         })
 }
 
+// ---------------------------------------------------------------------------------------
+// Boot time.
+// ---------------------------------------------------------------------------------------
+
+/// How long the last boot took, from `systemd-analyze`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Boot {
+    /// The stages in order ("firmware", "loader", "kernel", "initrd", "userspace") and
+    /// their seconds. Firmware and loader only show on UEFI systems that report them.
+    pub stages: Vec<(String, f64)>,
+    /// The whole boot, in seconds.
+    pub total: f64,
+    /// The slowest services to start (`systemd-analyze blame`), slowest first. Only
+    /// `.service` units, and none named after a device path: those names carry disk
+    /// serial numbers and UUIDs.
+    pub slowest: Vec<(String, f64)>,
+}
+
+/// Runs `systemd-analyze` and `systemd-analyze blame`. `None` when systemd-analyze is
+/// missing or the boot hasn't finished yet.
+pub fn boot() -> Option<Boot> {
+    let run = |args: &[&str]| {
+        Command::new("systemd-analyze")
+            .args(args)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    };
+    let mut boot = parse_startup(&run(&[])?)?;
+    if let Some(blame) = run(&["blame", "--no-pager"]) {
+        boot.slowest = parse_blame(&blame);
+    }
+    Some(boot)
+}
+
+/// Parses "Startup finished in 29.6s (firmware) + 6.5s (loader) + ... = 1min 46.6s".
+fn parse_startup(text: &str) -> Option<Boot> {
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("Startup finished in "))?;
+    let rest = line.strip_prefix("Startup finished in ")?;
+    let (parts, total) = rest.rsplit_once(" = ")?;
+    let stages = parts
+        .split(" + ")
+        .filter_map(|p| {
+            let (time, name) = p.trim().rsplit_once(" (")?;
+            Some((name.trim_end_matches(')').to_string(), seconds(time)?))
+        })
+        .collect();
+    Some(Boot {
+        stages,
+        total: seconds(total.trim())?,
+        slowest: Vec::new(),
+    })
+}
+
+/// Parses `systemd-analyze blame` lines ("4.123s foo.service"), keeping services only.
+fn parse_blame(text: &str) -> Vec<(String, f64)> {
+    text.lines()
+        .filter_map(|l| {
+            let (time, unit) = l.trim().rsplit_once(' ')?;
+            // Units named after a device path (`systemd-fsck@dev-disk-by\x2duuid-…`) carry
+            // disk IDs, so they're left out like the device units.
+            (unit.ends_with(".service") && !unit.contains("\\x2d"))
+                .then(|| Some((unit.to_string(), seconds(time.trim())?)))
+                .flatten()
+        })
+        .collect()
+}
+
+/// systemd's durations ("1min 4.564s", "350ms", "1h 2min 3.1s") in seconds.
+fn seconds(text: &str) -> Option<f64> {
+    let mut total = 0.0;
+    let mut any = false;
+    for part in text.split_whitespace() {
+        let split = part.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
+        let (number, unit) = part.split_at(split);
+        let n: f64 = number.parse().ok()?;
+        total += n * match unit {
+            "us" | "µs" => 0.000_001,
+            "ms" => 0.001,
+            "s" => 1.0,
+            "min" => 60.0,
+            "h" => 3600.0,
+            "d" => 86_400.0,
+            _ => return None,
+        };
+        any = true;
+    }
+    any.then_some(total)
+}
+
+// ---------------------------------------------------------------------------------------
+// .pacnew and .pacsave files.
+// ---------------------------------------------------------------------------------------
+
+/// A config file pacman left beside the one in use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pacnew {
+    /// The file, e.g. "/etc/pacman.conf.pacnew".
+    pub path: String,
+    /// When it was written (seconds since 1970).
+    pub modified: i64,
+}
+
+/// Finds `.pacnew` and `.pacsave` files under `/etc`, newest first. Folders that can't be
+/// read are skipped; links aren't followed.
+pub fn pacnew() -> Vec<Pacnew> {
+    let mut found = Vec::new();
+    walk(Path::new("/etc"), 0, &mut found);
+    found.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    found
+}
+
+/// Adds the `.pacnew`/`.pacsave` files in `dir` (and below, up to 8 levels) to `out`.
+fn walk(dir: &Path, depth: u32, out: &mut Vec<Pacnew>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path: PathBuf = entry.path();
+        if kind.is_dir() && depth < 8 {
+            walk(&path, depth + 1, out);
+        } else if kind.is_file() && is_pacnew(&path) {
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            out.push(Pacnew {
+                path: path.to_string_lossy().into_owned(),
+                modified,
+            });
+        }
+    }
+}
+
+/// Whether `path` ends in `.pacnew` or `.pacsave` (pacsave may carry a number: `.pacsave.1`).
+fn is_pacnew(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    name.ends_with(".pacnew") || name.ends_with(".pacsave") || name.contains(".pacsave.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn names_only_without_arguments_prefixes_or_assignments() {
-        assert_eq!(command_names("git commit -m 'a | b; c'"), vec!["git"]);
-        assert_eq!(
-            command_names("FOO=1 BAR=x sudo -E pacman -Syu"),
-            vec!["pacman"]
-        );
-        assert_eq!(
-            command_names("cat x | grep y && make; and echo done"),
-            vec!["cat", "grep", "make", "echo"]
-        );
-        assert_eq!(command_names("time nohup ./build.sh"), Vec::<&str>::new());
-        assert_eq!(command_names("echo \"a && b\" \\; ls"), vec!["echo"]);
-        assert!(command_names("   ").is_empty());
-    }
-
-    #[test]
-    fn fish_and_bash_histories() {
-        let fish = parse_fish(
-            "- cmd: ls -la\n  when: 1700000000\n- cmd: git status\n  when: 1700000100\n  paths:\n    - x\n",
-        );
-        assert_eq!(fish.len(), 2);
-        assert_eq!(fish[1].when, Some(1_700_000_100));
-        let bash = parse_bash("#1700000000\nls\nvim file\n#notanumber\n");
-        assert_eq!(bash[0].when, Some(1_700_000_000));
-        assert_eq!(bash[1].when, None);
-        assert_eq!(bash[2].line, "#notanumber");
-    }
-
-    #[test]
-    fn counts_only_known_names_and_keep_no_arguments() {
-        let entries = parse_fish(
-            "- cmd: git push origin secret-branch\n  when: 1700000000\n\
-             - cmd: git status\n  when: 1700003600\n\
-             - cmd: gti status\n  when: 1700003600\n\
-             - cmd: ls\n",
-        );
-        let c = count(&entries, &|n| ["git", "ls"].contains(&n));
-        assert_eq!(c.top, vec![("git".to_string(), 2), ("ls".to_string(), 1)]);
-        assert_eq!(c.total, 3);
-        // Only the two timed git entries have a day and hour.
-        assert_eq!(c.per_hour.iter().sum::<usize>(), 2);
-        assert!(c.per_day.iter().map(|d| d.1).sum::<usize>() == 2);
-        // Nothing but names is kept.
-        assert!(!format!("{c:?}").contains("secret"));
-    }
-
-    #[test]
-    fn aliases_assignments_and_failed_units() {
-        assert_eq!(
-            parse_aliases("alias ll='ls -l'\n  alias gs=\"git status\"\n# alias no"),
-            vec!["ll", "gs"]
-        );
-        assert!(is_assignment("PATH=/x") && !is_assignment("=x") && !is_assignment("a/b=c"));
+    fn failed_units() {
         let f = parse_failed("foo.service loaded failed failed Foo daemon thing\n", true);
         assert_eq!(f[0].unit, "foo.service");
         assert_eq!(f[0].description, "Foo daemon thing");
         assert!(f[0].user);
+    }
+
+    #[test]
+    fn boot_times() {
+        let boot = parse_startup(
+            "Startup finished in 29.600s (firmware) + 6.511s (loader) + 2.871s (kernel) + 1min 4.564s (initrd) + 3.065s (userspace) = 1min 46.612s \ngraphical.target reached after 3.065s in userspace.\n",
+        )
+        .unwrap();
+        assert_eq!(boot.stages.len(), 5);
+        assert_eq!(boot.stages[3].0, "initrd");
+        assert!((boot.stages[3].1 - 64.564).abs() < 1e-9);
+        assert!((boot.total - 106.612).abs() < 1e-9);
+        let blame = parse_blame(
+            "1min 15.636s dev-nvme2n1.device\n  4.1s foo.service\n 350ms bar.service\n 29ms systemd-fsck@dev-disk-by\\x2duuid-1234.service\n",
+        );
+        let names: Vec<&str> = blame.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["foo.service", "bar.service"]);
+        assert!((blame[1].1 - 0.35).abs() < 1e-9);
+        assert_eq!(seconds("1h 2min 3s"), Some(3723.0));
+        assert_eq!(seconds("junk"), None);
+        assert!(parse_startup("Bootup is not yet finished").is_none());
+    }
+
+    #[test]
+    fn pacnew_names() {
+        assert!(is_pacnew(Path::new("/etc/pacman.conf.pacnew")));
+        assert!(is_pacnew(Path::new("/etc/x.pacsave.1")));
+        assert!(!is_pacnew(Path::new("/etc/pacman.conf")));
     }
 
     #[test]

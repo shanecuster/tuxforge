@@ -133,18 +133,28 @@ pub enum Card {
     Pending,
     /// The Updates view's Upgrade history card (shares the Temperatures slot).
     Upgrades,
-    /// The Insights view's Top commands card (shares the CPU slot).
-    Commands,
+    /// The Insights view's Boot time card (shares the CPU slot).
+    Boot,
     /// The Insights view's Failed services card (shares the GPUs slot).
     FailedUnits,
     /// The Insights view's Orphans card (shares the Memory slot).
     Orphans,
     /// The Insights view's Backups card (shares the Drives slot).
     Backups,
-    /// The Insights view's Shell activity card (shares the Network slot).
+    /// The Insights view's .pacnew files card (shares the Network slot).
+    Pacnew,
+    /// The Commands view's Top commands card (shares the CPU slot).
+    Commands,
+    /// The Commands view's Top subcommands card (shares the GPUs slot).
+    Subcommands,
+    /// The Commands view's Alias suggestions card (shares the Memory slot).
+    Aliases,
+    /// The Commands view's New this week card (shares the Drives slot).
+    NewCommands,
+    /// The Commands view's Recent history card (shares the Network slot).
+    History,
+    /// The Commands view's Shell activity card (shares the Temperatures slot).
     Activity,
-    /// The Insights view's Busiest hours card (shares the Temperatures slot).
-    Hours,
 }
 
 impl Card {
@@ -152,12 +162,18 @@ impl Card {
     /// views share slots; cards on the same view never do.
     pub const fn slot(self) -> usize {
         match self {
-            Card::Cpu | Card::Repo | Card::RepoUpdates | Card::Commands => 0,
-            Card::Gpus | Card::Foreign | Card::AurUpdates | Card::FailedUnits => 1,
-            Card::Memory | Card::Flatpak | Card::FlatpakUpdates | Card::Orphans => 2,
-            Card::Drives | Card::AppImage | Card::Firmware | Card::Backups => 3,
-            Card::Network | Card::Largest | Card::Pending | Card::Activity => 4,
-            Card::Temperatures | Card::Installs | Card::Upgrades | Card::Hours => 5,
+            Card::Cpu | Card::Repo | Card::RepoUpdates | Card::Boot | Card::Commands => 0,
+            Card::Gpus
+            | Card::Foreign
+            | Card::AurUpdates
+            | Card::FailedUnits
+            | Card::Subcommands => 1,
+            Card::Memory | Card::Flatpak | Card::FlatpakUpdates | Card::Orphans | Card::Aliases => {
+                2
+            }
+            Card::Drives | Card::AppImage | Card::Firmware | Card::Backups | Card::NewCommands => 3,
+            Card::Network | Card::Largest | Card::Pending | Card::Pacnew | Card::History => 4,
+            Card::Temperatures | Card::Installs | Card::Upgrades | Card::Activity => 5,
         }
     }
 

@@ -9,7 +9,8 @@
 //! - [`mounts`]  mounted filesystems, and free space checks that can't freeze the screen.
 //! - [`hw`]      readers for the Hardware view: GPUs, memory, drives, network, sensors.
 //! - [`sw`]      readers for the Software view: pacman packages, Flatpaks, AppImages.
-//! - [`insights`] command counts (names only), failed units, orphans and backups.
+//! - [`commands`] shell history statistics, names only by default.
+//! - [`insights`] failed units, orphans, backups, boot time and .pacnew files.
 //! - [`updates`] pending repo, AUR, Flatpak and firmware updates (report only), cached.
 //! - [`facts`]   small system facts (kernel, uptime, install date) and number formatting.
 //! - [`logo`]    the distro logos (art from fastfetch) and picking one.
@@ -29,6 +30,7 @@
 pub mod app;
 pub mod background;
 pub mod banner;
+pub mod commands;
 pub mod config;
 pub mod facts;
 pub mod footer;

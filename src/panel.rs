@@ -24,6 +24,8 @@ pub struct Ctx<'a> {
     pub screenshot: bool,
     /// The `/` search text, empty when there is none. Panels with lists filter by it.
     pub search: &'a str,
+    /// Show full history lines (Commands view, `f`). Already false in screenshot mode.
+    pub full_lines: bool,
     /// This card's own colour (see [`Panel::card`]).
     pub card: Rgb,
 }
@@ -88,6 +90,10 @@ pub trait Panel {
     /// view is on screen.
     fn tick(&mut self) {}
 
+    /// Full history lines were turned on or off (`f` on the Commands view). Panels that
+    /// show history load the lines when `on` and drop them when not.
+    fn reveal(&mut self, _on: bool) {}
+
     /// Draws the panel's contents into `area`, the inside of its card (the UI has already
     /// drawn the border and title).
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx);
@@ -99,13 +105,16 @@ pub trait Panel {
 /// shared sample history the graph cards draw. Panels that share slow data (Software,
 /// Updates, Insights) share one loader, so it is read once per view.
 pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Panel>> {
+    use crate::panels::commands::{
+        ActivityPanel, AliasPanel, HistoryPanel as RecentPanel, Loader as CommandsLoader, NewPanel,
+        SubcommandsPanel, TopPanel,
+    };
     use crate::panels::graphs::{GraphPanel, Kind};
     use crate::panels::hardware::{
         CpuPanel, DrivesPanel, GpuPanel, MemoryPanel, NetworkPanel, SensorsPanel,
     };
     use crate::panels::insights::{
-        ActivityPanel, BackupsPanel, CommandsPanel, FailedPanel, HoursPanel,
-        Loader as InsightsLoader, OrphansPanel,
+        BackupsPanel, BootPanel, FailedPanel, Loader as InsightsLoader, OrphansPanel, PacnewPanel,
     };
     use crate::panels::overview::{SystemPanel, UsagePanel};
     use crate::panels::software::{
@@ -171,12 +180,24 @@ pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Pa
             let loader = InsightsLoader::new(config);
             vec![
                 Box::new(BackupsPanel::new(loader.clone())),
-                Box::new(CommandsPanel::new(loader.clone())),
                 Box::new(FailedPanel::new(loader.clone())),
                 Box::new(OrphansPanel::new(loader.clone())),
                 // Fill cards: under the others, hidden first in small windows.
-                Box::new(ActivityPanel::new(loader.clone())),
-                Box::new(HoursPanel::new(loader)),
+                Box::new(BootPanel::new(loader.clone())),
+                Box::new(PacnewPanel::new(loader)),
+            ]
+        }
+        View::Commands => {
+            // One loader shared by the cards, so the history is read once.
+            let loader = CommandsLoader::new();
+            vec![
+                Box::new(RecentPanel::new(loader.clone())),
+                Box::new(TopPanel::new(loader.clone())),
+                Box::new(SubcommandsPanel::new(loader.clone())),
+                Box::new(AliasPanel::new(loader.clone())),
+                Box::new(NewPanel::new(loader.clone())),
+                // Fill card: under the others, hidden first in small windows.
+                Box::new(ActivityPanel::new(loader)),
             ]
         }
     }

@@ -1,19 +1,16 @@
-//! The Insights view's panels: Backups, Top commands, Failed services and Orphans, plus
-//! two graphs that fill the spare height: shell activity per day and busiest hours.
+//! The Insights view's panels: Backups, Failed services and Orphans, plus Boot time and
+//! `.pacnew` files, which fill the spare height. (Command history has its own view.)
 //!
 //! Data comes from [`crate::insights`] in two background tasks shared by every card:
-//! - **slow** (reading shell history and the package database, ~0.3 s): on the first
-//!   visit, on `r`, and every 10 minutes while the view is open;
+//! - **slow** (the package database, boot timing, a walk of `/etc`): on the first visit,
+//!   on `r`, and every 10 minutes while the view is open;
 //! - **fast** (a few `systemctl` calls for failed units and backups): on the first visit,
 //!   on `r`, and every minute while the view is open, since a backup or a failure can
 //!   happen any time.
-//!
-//! Command counts hold names and numbers only; arguments never leave the reader.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{Local, TimeZone};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -23,30 +20,30 @@ use ratatui::widgets::Paragraph;
 use crate::background::Task;
 use crate::config::Config;
 use crate::facts::format_bytes;
-use crate::insights::{self, Backup, Commands, Orphan, Services};
+use crate::insights::{self, Backup, Boot, Orphan, Pacnew, Services};
 use crate::panel::{Ctx, Panel, Size, card_width};
 use crate::sw;
-use crate::theme::{Card, Rgb, Theme, color};
+use crate::theme::{Card, Rgb, color};
 use crate::widgets::{self, Look};
 
 use super::lists::*;
 
-/// How often the slow data (history, orphans) is re-read while the view is open.
+/// How often the slow data (orphans, boot time, .pacnew files) is re-read while the view
+/// is open.
 const SLOW_EVERY: Duration = Duration::from_secs(600);
 
 /// How often failed units and backups are re-read while the view is open.
 const FAST_EVERY: Duration = Duration::from_secs(60);
 
-/// How many commands the Top commands card ranks.
-const TOP: usize = 10;
-
-/// Shell history and orphans: the slow part.
+/// Orphans, boot time and .pacnew files: the slow part.
 #[derive(Debug, Default)]
 struct Slow {
-    /// Command counts; `None` when there's no fish or bash history.
-    commands: Option<Commands>,
     /// Orphan packages; `None` without pacman.
     orphans: Option<Vec<Orphan>>,
+    /// The last boot's timing; `None` without systemd-analyze.
+    boot: Option<Boot>,
+    /// `.pacnew` and `.pacsave` files under /etc, newest first.
+    pacnew: Vec<Pacnew>,
 }
 
 /// Failed units and backups: the fast part.
@@ -61,7 +58,7 @@ struct Fast {
 /// The two loaders, shared by every Insights card (cloning shares the tasks).
 #[derive(Clone)]
 pub struct Loader {
-    /// History and orphans.
+    /// Orphans, boot time and .pacnew files.
     slow: Task<Arc<Slow>>,
     /// Failed units and backups.
     fast: Task<Arc<Fast>>,
@@ -91,8 +88,9 @@ impl Loader {
     fn start_slow(&self) {
         self.slow.start(|| {
             Arc::new(Slow {
-                commands: insights::commands(),
                 orphans: insights::orphans(),
+                boot: insights::boot(),
+                pacnew: insights::pacnew(),
             })
         });
     }
@@ -116,48 +114,6 @@ impl Loader {
         if self.fast.age().is_some_and(|a| a >= FAST_EVERY) {
             self.start_fast();
         }
-    }
-}
-
-/// "Reading…" while a first read runs.
-fn reading(theme: &Theme) -> Vec<Line<'static>> {
-    vec![muted(theme, "Reading…")]
-}
-
-/// Bold text in `rgb`.
-fn bold(rgb: Rgb, text: impl Into<String>) -> Span<'static> {
-    Span::styled(
-        text.into(),
-        Style::new().fg(color(rgb)).add_modifier(Modifier::BOLD),
-    )
-}
-
-/// A local time as "today 13:00", "yesterday 13:05", "Dec 21 13:05" or "Dec 21 2025".
-fn when(secs: i64) -> String {
-    let Some(t) = Local.timestamp_opt(secs, 0).single() else {
-        return String::new();
-    };
-    let today = Local::now().date_naive();
-    let days = (today - t.date_naive()).num_days();
-    let time = t.format("%H:%M");
-    match days {
-        0 => format!("today {time}"),
-        1 => format!("yesterday {time}"),
-        _ if t.date_naive().format("%Y").to_string() == today.format("%Y").to_string() => {
-            format!("{} {time}", t.format("%b %-d"))
-        }
-        _ => t.format("%b %-d %Y").to_string(),
-    }
-}
-
-/// A span of seconds as "9 s", "4 min", "15 h", "6 days".
-fn span(secs: i64) -> String {
-    let secs = secs.max(0);
-    match secs {
-        0..60 => format!("{secs} s"),
-        60..3600 => format!("{} min", secs / 60),
-        3600..172_800 => format!("{} h", secs / 3600),
-        _ => format!("{} days", secs / 86_400),
     }
 }
 
@@ -296,107 +252,6 @@ impl Panel for BackupsPanel {
 /// Now, in seconds since 1970.
 fn now() -> i64 {
     i64::try_from(crate::updates::now()).unwrap_or(0)
-}
-
-// ---------------------------------------------------------------------------------------
-// Top commands.
-// ---------------------------------------------------------------------------------------
-
-/// The most used commands as bars, with counts and shares.
-pub struct CommandsPanel {
-    /// The shared loader.
-    loader: Loader,
-}
-
-impl CommandsPanel {
-    /// A top-commands panel over `loader`.
-    pub fn new(loader: Loader) -> CommandsPanel {
-        CommandsPanel { loader }
-    }
-
-    /// The panel's text at `width` columns. With a search, the top matching commands.
-    fn lines(&self, look: Look, search: &str, width: u16) -> Vec<Line<'static>> {
-        let theme = look.theme;
-        let Some(slow) = self.loader.slow.value() else {
-            return reading(theme);
-        };
-        let Some(c) = slow.commands.as_ref() else {
-            return vec![muted(theme, "not available: no fish or bash history")];
-        };
-        let mut lines = summary(
-            theme,
-            &[
-                (c.total.to_string(), "commands"),
-                (c.top.len().to_string(), "different"),
-                (c.sources.join(" + "), "history"),
-            ],
-            width,
-        );
-        let top: Vec<&(String, usize)> = c
-            .top
-            .iter()
-            .filter(|(n, _)| search.is_empty() || sw::find(n, search).is_some())
-            .take(TOP)
-            .collect();
-        if top.is_empty() {
-            lines.push(matches_line(look, 0, search));
-            return lines;
-        }
-        let most = top[0].1.max(1) as f64;
-        let name_width = top
-            .iter()
-            .map(|(n, _)| n.chars().count())
-            .max()
-            .unwrap_or(0)
-            .min(16);
-        let count_width = top[0].1.to_string().len();
-        // Name, bar, count and share: "git  ████▌  901  21%".
-        let bar_width = usize::from(width).saturating_sub(name_width + count_width + 7);
-        let highlight = Style::new()
-            .fg(color(theme.bg))
-            .bg(color(look.card))
-            .add_modifier(Modifier::BOLD);
-        for (name, n) in top {
-            let shown = widgets::truncate(name, name_width);
-            let hit = sw::find(&shown, search);
-            let mut spans = highlighted(
-                &format!("{shown:<name_width$}"),
-                hit.as_ref(),
-                Style::new().fg(color(look.card)),
-                highlight,
-            );
-            spans.push(Span::raw(" "));
-            let bar = crate::graph::bar(theme, look.card, *n as f64 / most, bar_width as u16);
-            let drawn: usize = bar.iter().map(Span::width).sum();
-            spans.extend(bar);
-            spans.push(Span::raw(" ".repeat(bar_width - drawn + 1)));
-            spans.push(number(theme, format!("{n:>count_width$}")));
-            let share = *n as f64 * 100.0 / c.total.max(1) as f64;
-            spans.push(word(theme, format!(" {share:>3.0}%")));
-            lines.push(Line::from(spans));
-        }
-        lines
-    }
-}
-
-impl Panel for CommandsPanel {
-    fn title(&self) -> &str {
-        "Top commands"
-    }
-
-    fn card(&self) -> Option<Card> {
-        Some(Card::Commands)
-    }
-
-    fn size(&self, available: Rect, search: &str) -> Size {
-        let lines = self.lines(Look::for_measuring(), search, card_width(available));
-        sized(lines.len(), false)
-    }
-
-    fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
-        let lines = self.lines(ctx.look(), ctx.search, area.width);
-        frame.render_widget(Paragraph::new(lines), area);
-    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -594,134 +449,20 @@ impl Panel for OrphansPanel {
 }
 
 // ---------------------------------------------------------------------------------------
-// Shell activity and busiest hours (fill cards).
+// Boot time (fill card).
 // ---------------------------------------------------------------------------------------
 
-/// The most days the activity chart covers.
-const MAX_DAYS: usize = 180;
-
-/// Commands per day as a braille bar chart. A fill card: it takes spare height and is
-/// hidden first in small windows.
-pub struct ActivityPanel {
+/// How long the last boot took: a bar split into its stages (firmware, loader, kernel,
+/// initrd, userspace) and the slowest services as bars, as many as fit. A fill card.
+pub struct BootPanel {
     /// The shared loader.
     loader: Loader,
 }
 
-impl ActivityPanel {
-    /// An activity panel over `loader`.
-    pub fn new(loader: Loader) -> ActivityPanel {
-        ActivityPanel { loader }
-    }
-
-    /// The panel's text in `width` × `height`, with `today` as a day number.
-    fn lines(&self, look: Look, width: u16, height: u16, today: i64) -> Vec<Line<'static>> {
-        let theme = look.theme;
-        let Some(slow) = self.loader.slow.value() else {
-            return reading(theme);
-        };
-        let Some(c) = slow.commands.as_ref().filter(|c| !c.per_day.is_empty()) else {
-            return vec![muted(
-                theme,
-                "No timed history (fish records times; bash only with HISTTIMEFORMAT)",
-            )];
-        };
-        // One day per cell (two dot columns), up to the width.
-        let days = usize::from(width).clamp(7, MAX_DAYS);
-        let mut counts = vec![0usize; days];
-        for &(day, n) in &c.per_day {
-            if let Ok(back) = usize::try_from(today - day)
-                && back < days
-            {
-                counts[days - 1 - back] += n;
-            }
-        }
-        let shown: usize = counts.iter().sum();
-        let busiest = counts
-            .iter()
-            .enumerate()
-            .max_by_key(|&(i, n)| (*n, i))
-            .map(|(i, n)| (today - (days - 1 - i) as i64, *n));
-        let in_days = format!("commands in {days} days");
-        let mut pairs = vec![
-            (shown.to_string(), in_days.as_str()),
-            (counts[days - 1].to_string(), "today"),
-        ];
-        let busiest_label;
-        if let Some((day, n)) = busiest.filter(|b| b.1 > 0) {
-            busiest_label = format!("on {}, the busiest day", day_name(day));
-            pairs.push((n.to_string(), busiest_label.as_str()));
-        }
-        let mut lines = summary(theme, &pairs, width);
-        let rows = usize::from(height).saturating_sub(lines.len() + 1);
-        if rows > 0 {
-            let (samples, _) = month_columns(&counts, usize::from(width));
-            let top = counts.iter().copied().max().unwrap_or(1).max(1) as f64;
-            lines.extend(crate::graph::braille(
-                theme,
-                look.card,
-                &samples,
-                top,
-                width,
-                rows as u16,
-            ));
-            lines.push(ends(theme, &format!("{days} days ago"), "today", width));
-        }
-        lines
-    }
-}
-
-/// A day number as "Dec 3".
-fn day_name(day: i64) -> String {
-    chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
-        .and_then(|e| e.checked_add_signed(chrono::Duration::days(day)))
-        .map(|d| d.format("%b %-d").to_string())
-        .unwrap_or_default()
-}
-
-/// A muted axis line with `left` and `right` at the two ends.
-fn ends(theme: &Theme, left: &str, right: &str, width: u16) -> Line<'static> {
-    let gap = usize::from(width).saturating_sub(left.chars().count() + right.chars().count());
-    muted(theme, format!("{left}{}{right}", " ".repeat(gap)))
-}
-
-impl Panel for ActivityPanel {
-    fn title(&self) -> &str {
-        "Shell activity"
-    }
-
-    fn card(&self) -> Option<Card> {
-        Some(Card::Activity)
-    }
-
-    fn size(&self, _available: Rect, _search: &str) -> Size {
-        Size {
-            height: 6,
-            wide: false,
-            fill: true,
-        }
-    }
-
-    fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
-        let lines = self.lines(
-            ctx.look(),
-            area.width,
-            area.height,
-            insights::today_number(),
-        );
-        frame.render_widget(Paragraph::new(lines), area);
-    }
-}
-
-/// Commands by hour of the day, as 24 braille bars. A fill card.
-pub struct HoursPanel {
-    /// The shared loader.
-    loader: Loader,
-}
-
-impl HoursPanel {
-    /// A busiest-hours panel over `loader`.
-    pub fn new(loader: Loader) -> HoursPanel {
-        HoursPanel { loader }
+impl BootPanel {
+    /// A boot-time panel over `loader`.
+    pub fn new(loader: Loader) -> BootPanel {
+        BootPanel { loader }
     }
 
     /// The panel's text in `width` × `height`.
@@ -730,61 +471,124 @@ impl HoursPanel {
         let Some(slow) = self.loader.slow.value() else {
             return reading(theme);
         };
-        let Some(c) = slow
-            .commands
-            .as_ref()
-            .filter(|c| c.per_hour.iter().any(|&n| n > 0))
-        else {
-            return vec![muted(theme, "No timed history")];
-        };
-        let (busiest, n) = c
-            .per_hour
-            .iter()
-            .enumerate()
-            .max_by_key(|&(h, n)| (*n, std::cmp::Reverse(h)))
-            .map(|(h, n)| (h, *n))
-            .unwrap_or((0, 0));
-        let label = format!("{busiest:02}:00–{:02}:00", (busiest + 1) % 24);
-        let mut lines = vec![Line::from(vec![
-            word(theme, "Busiest "),
-            number(theme, label),
-            word(theme, format!(" ({n} commands)")),
-        ])];
-        let rows = usize::from(height).saturating_sub(2);
-        if rows > 0 {
-            let (samples, starts) = month_columns(&c.per_hour, usize::from(width));
-            let top = n.max(1) as f64;
-            lines.extend(crate::graph::braille(
+        let Some(boot) = slow.boot.as_ref() else {
+            return vec![muted(
                 theme,
-                look.card,
-                &samples,
-                top,
-                width,
-                rows as u16,
-            ));
-            // Hour labels every six hours, under their bars.
-            let mut text = String::new();
-            for hour in [0usize, 6, 12, 18] {
-                let at = starts[hour];
-                let used = text.chars().count();
-                if at >= used {
-                    text.push_str(&" ".repeat(at - used));
-                    text.push_str(&format!("{hour:02}"));
-                }
+                "not available: systemd-analyze has no boot timing",
+            )];
+        };
+        let mut lines = vec![Line::from(vec![
+            word(theme, "Last boot took "),
+            number(theme, secs(boot.total)),
+        ])];
+        // The stages as one bar, each in its own colour, with a legend.
+        if boot.total > 0.0 && !boot.stages.is_empty() {
+            let width_cells = usize::from(width);
+            let mut spans = Vec::new();
+            let mut used = 0;
+            for (i, (_, t)) in boot.stages.iter().enumerate() {
+                let end = if i + 1 == boot.stages.len() {
+                    width_cells
+                } else {
+                    (((used as f64) + t / boot.total * width_cells as f64).round() as usize)
+                        .min(width_cells)
+                };
+                let cells = end
+                    .saturating_sub(used)
+                    .max(1)
+                    .min(width_cells - used.min(width_cells));
+                used += cells;
+                spans.push(Span::styled(
+                    "█".repeat(cells),
+                    Style::new().fg(color(stage_colour(look, i))),
+                ));
             }
-            lines.push(muted(theme, text));
+            lines.push(Line::from(spans));
+            let legend = boot
+                .stages
+                .iter()
+                .enumerate()
+                .map(|(i, (name, t))| {
+                    vec![
+                        Span::styled("■ ", Style::new().fg(color(stage_colour(look, i)))),
+                        Span::styled(name.clone(), Style::new().fg(color(theme.fg))),
+                        Span::styled(
+                            format!(" {}", secs(*t)),
+                            Style::new()
+                                .fg(color(stage_colour(look, i)))
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]
+                })
+                .collect();
+            lines.extend(widgets::flow(
+                Vec::new(),
+                legend,
+                Span::raw("   "),
+                0,
+                width_cells,
+            ));
+        }
+        // The slowest services, as many as fit.
+        let room = usize::from(height).saturating_sub(lines.len() + 2);
+        if room > 0 && !boot.slowest.is_empty() {
+            lines.push(Line::default());
+            lines.push(muted(theme, "Slowest services to start"));
+            let shown = &boot.slowest[..room.min(boot.slowest.len())];
+            let top = shown[0].1.max(0.001);
+            let name_width = shown
+                .iter()
+                .map(|(n, _)| n.chars().count())
+                .max()
+                .unwrap_or(0)
+                .min(usize::from(width) / 2);
+            let times: Vec<String> = shown.iter().map(|(_, t)| secs(*t)).collect();
+            let time_width = times.iter().map(|t| t.len()).max().unwrap_or(0);
+            let bar_width = usize::from(width).saturating_sub(name_width + time_width + 2);
+            for ((name, t), time) in shown.iter().zip(times) {
+                let mut spans = vec![Span::styled(
+                    format!("{:<name_width$} ", widgets::truncate(name, name_width)),
+                    Style::new().fg(color(look.card)),
+                )];
+                let bar = crate::graph::bar(theme, look.card, t / top, bar_width as u16);
+                let drawn: usize = bar.iter().map(Span::width).sum();
+                spans.extend(bar);
+                spans.push(Span::raw(" ".repeat(bar_width - drawn + 1)));
+                spans.push(number(theme, format!("{time:>time_width$}")));
+                lines.push(Line::from(spans));
+            }
         }
         lines
     }
 }
 
-impl Panel for HoursPanel {
+/// The colour of the `index`th boot stage: the theme's card colours in turn, starting
+/// with this card's own. Never a status colour.
+fn stage_colour(look: Look, index: usize) -> Rgb {
+    let cards = look.theme.cards;
+    // Start from this card's own colour so the first stage matches the card.
+    let own = cards.iter().position(|c| *c == look.card).unwrap_or(0);
+    cards[(own + index) % cards.len()]
+}
+
+/// Seconds as "1min 4.6s", "29.6s" or "350ms".
+fn secs(t: f64) -> String {
+    if t < 1.0 {
+        format!("{:.0}ms", t * 1000.0)
+    } else if t < 60.0 {
+        format!("{t:.1}s")
+    } else {
+        format!("{}min {:.1}s", (t / 60.0).floor() as u64, t % 60.0)
+    }
+}
+
+impl Panel for BootPanel {
     fn title(&self) -> &str {
-        "Busiest hours"
+        "Boot time"
     }
 
     fn card(&self) -> Option<Card> {
-        Some(Card::Hours)
+        Some(Card::Boot)
     }
 
     fn size(&self, _available: Rect, _search: &str) -> Size {
@@ -797,6 +601,105 @@ impl Panel for HoursPanel {
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
         let lines = self.lines(ctx.look(), area.width, area.height);
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// .pacnew files (fill card).
+// ---------------------------------------------------------------------------------------
+
+/// `.pacnew` and `.pacsave` files waiting to be merged, newest first. A fill card.
+pub struct PacnewPanel {
+    /// The shared loader.
+    loader: Loader,
+}
+
+impl PacnewPanel {
+    /// A .pacnew panel over `loader`.
+    pub fn new(loader: Loader) -> PacnewPanel {
+        PacnewPanel { loader }
+    }
+
+    /// The panel's text in `width` × `height`, with `search` filtering by path.
+    fn lines(&self, look: Look, search: &str, width: u16, height: u16) -> Vec<Line<'static>> {
+        let theme = look.theme;
+        let Some(slow) = self.loader.slow.value() else {
+            return reading(theme);
+        };
+        let files = &slow.pacnew;
+        if files.is_empty() {
+            return vec![
+                Line::from(bold(theme.ok, "No .pacnew or .pacsave files")),
+                muted(theme, "Every config in /etc is merged"),
+            ];
+        }
+        let pacsave = files
+            .iter()
+            .filter(|f| !f.path.ends_with(".pacnew"))
+            .count();
+        // Unmerged config is a maintenance warning, so the count is in the warning colour.
+        let mut lines = vec![Line::from(vec![
+            bold(theme.warn, (files.len() - pacsave).to_string()),
+            word(theme, " .pacnew · "),
+            bold(theme.warn, pacsave.to_string()),
+            word(theme, " .pacsave · merge with pacdiff"),
+        ])];
+        let shown: Vec<&Pacnew> = files
+            .iter()
+            .filter(|f| search.is_empty() || sw::find(&f.path, search).is_some())
+            .collect();
+        if !search.is_empty() {
+            lines.push(matches_line(look, shown.len(), search));
+        }
+        let room = usize::from(height).saturating_sub(lines.len());
+        let fits = if shown.len() > room {
+            room.saturating_sub(1)
+        } else {
+            shown.len()
+        };
+        let highlight = Style::new()
+            .fg(color(theme.bg))
+            .bg(color(look.card))
+            .add_modifier(Modifier::BOLD);
+        for f in &shown[..fits] {
+            let age = format!(" {}", when(f.modified));
+            let room = usize::from(width).saturating_sub(age.chars().count());
+            let path = widgets::truncate(&f.path, room);
+            let hit = sw::find(&path, search);
+            let mut spans = highlighted(
+                &path,
+                hit.as_ref(),
+                Style::new().fg(color(look.card)),
+                highlight,
+            );
+            spans.push(word(theme, age));
+            lines.push(Line::from(spans));
+        }
+        lines.extend(more_line(theme, shown.len() - fits, !search.is_empty()));
+        lines
+    }
+}
+
+impl Panel for PacnewPanel {
+    fn title(&self) -> &str {
+        ".pacnew files"
+    }
+
+    fn card(&self) -> Option<Card> {
+        Some(Card::Pacnew)
+    }
+
+    fn size(&self, _available: Rect, _search: &str) -> Size {
+        Size {
+            height: 5,
+            wide: false,
+            fill: true,
+        }
+    }
+
+    fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
+        let lines = self.lines(ctx.look(), ctx.search, area.width, area.height);
         frame.render_widget(Paragraph::new(lines), area);
     }
 }
@@ -830,25 +733,33 @@ mod tests {
         loader
     }
 
-    /// Sample data: three commands, one failed unit, one orphan, two backups.
-    fn sample(now: i64, today: i64) -> Loader {
-        let mut per_hour = [0; 24];
-        per_hour[17] = 5;
-        per_hour[9] = 2;
-        let commands = Commands {
-            top: vec![("git".into(), 6), ("ls".into(), 3), ("cargo".into(), 1)],
-            total: 10,
-            per_day: vec![(today - 3, 4), (today, 3)],
-            per_hour,
-            sources: vec!["fish", "bash"],
-        };
+    /// Sample data: one failed unit, one orphan, two backups, a boot and two .pacnew files.
+    fn sample(now: i64) -> Loader {
         loaded(
             Slow {
-                commands: Some(commands),
                 orphans: Some(vec![Orphan {
                     name: "libold".into(),
                     size: 2 << 20,
                 }]),
+                boot: Some(Boot {
+                    stages: vec![
+                        ("firmware".into(), 10.0),
+                        ("kernel".into(), 2.0),
+                        ("userspace".into(), 8.0),
+                    ],
+                    total: 20.0,
+                    slowest: vec![("slow.service".into(), 4.0), ("quick.service".into(), 0.35)],
+                }),
+                pacnew: vec![
+                    Pacnew {
+                        path: "/etc/pacman.conf.pacnew".into(),
+                        modified: now - 60,
+                    },
+                    Pacnew {
+                        path: "/etc/x.pacsave".into(),
+                        modified: now - 86_400 * 40,
+                    },
+                ],
             },
             Fast {
                 services: Some(Services {
@@ -886,7 +797,7 @@ mod tests {
     #[test]
     fn backups_show_last_run_result_and_next() {
         let now = 1_800_000_000;
-        let panel = BackupsPanel::new(sample(now, 0));
+        let panel = BackupsPanel::new(sample(now));
         let t = text(&panel.lines(Look::for_measuring(), 160, now));
         assert!(t.contains("restic-backup  last run"), "{t}");
         assert!(
@@ -928,26 +839,8 @@ mod tests {
     }
 
     #[test]
-    fn top_commands_as_bars_with_search() {
-        let panel = CommandsPanel::new(sample(0, 0));
-        let lines = panel.lines(Look::for_measuring(), "", 50);
-        let t = text(&lines);
-        assert!(
-            t.starts_with("10 commands · 3 different · fish + bash history"),
-            "{t}"
-        );
-        assert!(t.contains("git   ") && t.contains(" 6  60%"), "{t}");
-        assert!(lines[1..].iter().all(|l| l.width() == 50), "{t}");
-        let found = text(&panel.lines(Look::for_measuring(), "car", 50));
-        assert!(
-            found.contains("cargo") && !found.contains("git "),
-            "{found}"
-        );
-    }
-
-    #[test]
     fn failed_units_and_orphans() {
-        let loader = sample(0, 0);
+        let loader = sample(0);
         let failed = text(&FailedPanel::new(loader.clone()).lines(Look::for_measuring(), "", 40));
         assert!(
             failed.starts_with("1 failed unit\nsystem degraded · user running"),
@@ -966,22 +859,37 @@ mod tests {
     }
 
     #[test]
-    fn activity_and_hours_fill_their_height() {
-        let today = 20_000;
-        let loader = sample(0, today);
-        let lines = ActivityPanel::new(loader.clone()).lines(Look::for_measuring(), 80, 8, today);
+    fn boot_time_stages_and_slowest_services() {
+        let lines = BootPanel::new(sample(0)).lines(Look::for_measuring(), 60, 10);
         let t = text(&lines);
+        assert!(t.starts_with("Last boot took 20.0s"), "{t}");
+        // The stage bar fills the width.
+        assert_eq!(lines[1].width(), 60, "{t}");
         assert!(
-            t.starts_with("7 commands in 80 days · 3 today · 4 on "),
+            t.contains("firmware 10.0s") && t.contains("userspace 8.0s"),
             "{t}"
         );
-        assert!(t.contains("80 days ago") && t.contains("today"), "{t}");
-        assert_eq!(lines.len(), 8, "{t}");
-        let lines = HoursPanel::new(loader).lines(Look::for_measuring(), 48, 6);
-        let t = text(&lines);
-        assert!(t.starts_with("Busiest 17:00–18:00 (5 commands)"), "{t}");
-        assert!(t.contains("00") && t.contains("18"), "{t}");
-        assert_eq!(lines.len(), 6, "{t}");
+        assert!(t.contains("slow.service") && t.contains("350ms"), "{t}");
+        // A short card drops the services, never the stages.
+        let short = text(&BootPanel::new(sample(0)).lines(Look::for_measuring(), 60, 4));
+        assert!(!short.contains("slow.service"), "{short}");
+        assert_eq!(secs(64.5), "1min 4.5s");
+    }
+
+    #[test]
+    fn pacnew_files_with_search() {
+        let panel = PacnewPanel::new(sample(now()));
+        let t = text(&panel.lines(Look::for_measuring(), "", 60, 6));
+        assert!(
+            t.starts_with("1 .pacnew · 1 .pacsave · merge with pacdiff"),
+            "{t}"
+        );
+        assert!(t.contains("/etc/pacman.conf.pacnew today"), "{t}");
+        let found = text(&panel.lines(Look::for_measuring(), "pacman", 60, 6));
+        assert!(
+            found.contains("1 match") && !found.contains("x.pacsave"),
+            "{found}"
+        );
     }
 
     #[test]

@@ -9,7 +9,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::panel::{CARD_CHROME, Size, card_height};
-use crate::theme::{Theme, color};
+use chrono::{Local, TimeZone};
+
+use crate::theme::{Rgb, Theme, color};
 use crate::widgets::{self, Look};
 
 /// List rows a card shows without a search (the rest are counted in a "+ N more" line).
@@ -264,4 +266,60 @@ pub(crate) fn month_columns(counts: &[usize], width: usize) -> (Vec<Option<f64>>
         samples.extend(std::iter::repeat_n(None, per - bar));
     }
     (samples, starts)
+}
+
+/// "Reading…" while a first read runs.
+pub(crate) fn reading(theme: &Theme) -> Vec<Line<'static>> {
+    vec![muted(theme, "Reading…")]
+}
+
+/// Bold text in `rgb`.
+pub(crate) fn bold(rgb: Rgb, text: impl Into<String>) -> Span<'static> {
+    Span::styled(
+        text.into(),
+        Style::new().fg(color(rgb)).add_modifier(Modifier::BOLD),
+    )
+}
+
+/// A local time as "today 13:00", "yesterday 13:05", "Dec 21 13:05" or "Dec 21 2025".
+pub(crate) fn when(secs: i64) -> String {
+    let Some(t) = Local.timestamp_opt(secs, 0).single() else {
+        return String::new();
+    };
+    let today = Local::now().date_naive();
+    let days = (today - t.date_naive()).num_days();
+    let time = t.format("%H:%M");
+    match days {
+        0 => format!("today {time}"),
+        1 => format!("yesterday {time}"),
+        _ if t.date_naive().format("%Y").to_string() == today.format("%Y").to_string() => {
+            format!("{} {time}", t.format("%b %-d"))
+        }
+        _ => t.format("%b %-d %Y").to_string(),
+    }
+}
+
+/// A span of seconds as "9 s", "4 min", "15 h", "6 days".
+pub(crate) fn span(secs: i64) -> String {
+    let secs = secs.max(0);
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min", secs / 60),
+        3600..172_800 => format!("{} h", secs / 3600),
+        _ => format!("{} days", secs / 86_400),
+    }
+}
+
+/// A day number as "Dec 3".
+pub(crate) fn day_name(day: i64) -> String {
+    chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
+        .and_then(|e| e.checked_add_signed(chrono::Duration::days(day)))
+        .map(|d| d.format("%b %-d").to_string())
+        .unwrap_or_default()
+}
+
+/// A muted axis line with `left` and `right` at the two ends.
+pub(crate) fn ends(theme: &Theme, left: &str, right: &str, width: u16) -> Line<'static> {
+    let gap = usize::from(width).saturating_sub(left.chars().count() + right.chars().count());
+    muted(theme, format!("{left}{}{right}", " ".repeat(gap)))
 }

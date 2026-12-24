@@ -41,8 +41,12 @@ pub struct App {
     pub theme: &'static Theme,
     /// What the keyboard is driving.
     pub mode: Mode,
-    /// Screenshot mode (`x`): hides IP and MAC addresses, serials and the hostname.
+    /// Screenshot mode (`x`): hides IP and MAC addresses, serials, the hostname and full
+    /// history lines.
     pub screenshot: bool,
+    /// Full history lines shown on the Commands view (`f`). Never on in screenshot mode,
+    /// and turned off when you leave the view; see [`App::show_full_lines`].
+    reveal: bool,
     /// The search text typed after `/`; empty when there is no search.
     pub search: String,
     /// A one-line message for the footer ("Theme: Nord"), cleared by the next key.
@@ -83,6 +87,7 @@ impl App {
             theme: theme::find_or_default(&config.theme),
             mode: Mode::Normal,
             screenshot: false,
+            reveal: false,
             search: String::new(),
             status: None,
             hostname: privacy::hostname(),
@@ -97,6 +102,24 @@ impl App {
         };
         app.load_view();
         app
+    }
+
+    /// Whether full history lines are shown: asked for with `f`, and never in screenshot
+    /// mode (checked here too, so no path can show them while it's on).
+    pub fn show_full_lines(&self) -> bool {
+        self.reveal && !self.screenshot && self.view == View::Commands
+    }
+
+    /// Turns full history lines on or off, telling every panel so the Commands view can
+    /// read the lines when they're wanted and drop them when they're not.
+    fn set_reveal(&mut self, on: bool) {
+        if self.reveal == on {
+            return;
+        }
+        self.reveal = on;
+        for panel in self.panels.iter_mut().flatten() {
+            panel.reveal(on);
+        }
     }
 
     /// The current view's panels, for drawing.
@@ -160,8 +183,27 @@ impl App {
                 self.status = Some(format!("Refreshed {}", self.view.title()));
             }
             KeyCode::Char('/') => self.mode = Mode::Search,
+            KeyCode::Char('f') if self.view == View::Commands => {
+                if self.screenshot {
+                    self.status = Some("Full lines stay hidden in screenshot mode".into());
+                } else {
+                    self.set_reveal(!self.reveal);
+                    self.status = Some(
+                        if self.reveal {
+                            "Showing full lines (kept in memory only; f hides them)"
+                        } else {
+                            "Showing command names only"
+                        }
+                        .into(),
+                    );
+                }
+            }
             KeyCode::Char('x') => {
                 self.screenshot = !self.screenshot;
+                // Screenshot mode drops full lines at once.
+                if self.screenshot {
+                    self.set_reveal(false);
+                }
                 self.status = Some(
                     if self.screenshot {
                         "Screenshot mode on: private details hidden"
@@ -249,6 +291,10 @@ impl App {
 
     /// Shows `view`, loading its panels the first time.
     fn switch_to(&mut self, view: View) {
+        // Full lines never outlive the visit that asked for them.
+        if view != self.view {
+            self.set_reveal(false);
+        }
         self.view = view;
         self.load_view();
     }
@@ -303,7 +349,7 @@ mod tests {
         press(&mut app, KeyCode::Char('5'));
         assert_eq!(app.view, View::Insights);
         press(&mut app, KeyCode::Tab);
-        assert_eq!(app.view, View::Overview);
+        assert_eq!(app.view, View::Commands);
         press(&mut app, KeyCode::BackTab);
         assert_eq!(app.view, View::Insights);
     }
@@ -351,6 +397,30 @@ mod tests {
         assert_eq!(app.mode, Mode::Normal);
         press(&mut app, KeyCode::Esc);
         assert!(app.search.is_empty());
+    }
+
+    #[test]
+    fn full_lines_only_on_request_never_in_screenshot_mode_and_not_after_leaving() {
+        let (mut app, _) = app("reveal");
+        // `f` does nothing outside the Commands view.
+        press(&mut app, KeyCode::Char('f'));
+        assert!(!app.show_full_lines());
+        press(&mut app, KeyCode::Char('c'));
+        press(&mut app, KeyCode::Char('f'));
+        assert!(app.show_full_lines());
+        // Screenshot mode turns them off and refuses to turn them on.
+        press(&mut app, KeyCode::Char('x'));
+        assert!(!app.show_full_lines());
+        press(&mut app, KeyCode::Char('f'));
+        assert!(!app.show_full_lines());
+        press(&mut app, KeyCode::Char('x'));
+        assert!(!app.show_full_lines());
+        // Leaving the view turns them off.
+        press(&mut app, KeyCode::Char('f'));
+        assert!(app.show_full_lines());
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('c'));
+        assert!(!app.show_full_lines());
     }
 
     #[test]

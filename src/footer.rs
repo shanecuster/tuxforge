@@ -110,6 +110,15 @@ fn hint_items(app: &App, more_below: bool) -> (Vec<Item>, usize) {
     ] {
         items.push(Item::hint(key, text));
     }
+    // The Commands view's own key: full lines or names only.
+    if app.view == View::Commands {
+        let text = if app.show_full_lines() {
+            "names only"
+        } else {
+            "full lines"
+        };
+        items.push(Item::hint("f", text));
+    }
     if !app.search.is_empty() {
         items.push(Item::plain(Kind::Search, format!("search: {}", app.search)));
     }
@@ -280,9 +289,9 @@ mod tests {
 
     #[test]
     fn medium_windows_break_between_view_keys_and_the_rest() {
-        let out = lines(&app(), 70, false);
+        let out = lines(&app(), 80, false);
         assert_eq!(out.len(), 2);
-        assert!(out[0].ends_with("i insights"), "{out:?}");
+        assert!(out[0].ends_with("c commands"), "{out:?}");
         assert!(out[1].starts_with(" t theme"), "{out:?}");
     }
 

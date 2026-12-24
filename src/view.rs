@@ -1,4 +1,4 @@
-//! The five views and the keys that switch between them.
+//! The six views and the keys that switch between them.
 //!
 //! Like zerohour's main/stats screens, a view is just a value of an enum: switching view is
 //! changing which value is current. Each view owns its own list of panels (see
@@ -15,18 +15,22 @@ pub enum View {
     Software,
     /// Pending package and firmware updates.
     Updates,
-    /// Most used commands, failed services, orphan packages and backups.
+    /// Backups, failed services, orphan packages, boot time and .pacnew files.
     Insights,
+    /// Shell history: top commands and subcommands, alias suggestions, new commands,
+    /// recent history and activity.
+    Commands,
 }
 
 impl View {
-    /// Every view, in tab order. `Tab` walks this list; `1`-`5` index it.
-    pub const ALL: [View; 5] = [
+    /// Every view, in tab order. `Tab` walks this list; `1`-`6` index it.
+    pub const ALL: [View; 6] = [
         View::Overview,
         View::Hardware,
         View::Software,
         View::Updates,
         View::Insights,
+        View::Commands,
     ];
 
     /// The name shown on the tab bar.
@@ -37,6 +41,7 @@ impl View {
             View::Software => "Software",
             View::Updates => "Updates",
             View::Insights => "Insights",
+            View::Commands => "Commands",
         }
     }
 
@@ -49,15 +54,16 @@ impl View {
             View::Software => 's',
             View::Updates => 'u',
             View::Insights => 'i',
+            View::Commands => 'c',
         }
     }
 
-    /// This view's position in [`View::ALL`] (0-4).
+    /// This view's position in [`View::ALL`] (0-5).
     pub fn index(self) -> usize {
         View::ALL.iter().position(|&v| v == self).unwrap_or(0)
     }
 
-    /// The view a key jumps to: its letter or its number (`1` = Overview ... `5` = Insights).
+    /// The view a key jumps to: its letter or its number (`1` = Overview ... `6` = Commands).
     /// `None` for any other key.
     pub fn from_key(c: char) -> Option<View> {
         if let Some(digit) = c.to_digit(10) {
@@ -69,12 +75,12 @@ impl View {
         View::ALL.iter().copied().find(|v| v.key() == c)
     }
 
-    /// The next view, wrapping from Insights back to Overview (the `Tab` key).
+    /// The next view, wrapping from Commands back to Overview (the `Tab` key).
     pub fn next(self) -> View {
         View::ALL[(self.index() + 1) % View::ALL.len()]
     }
 
-    /// The previous view, wrapping from Overview to Insights (`Shift+Tab`).
+    /// The previous view, wrapping from Overview to Commands (`Shift+Tab`).
     pub fn prev(self) -> View {
         View::ALL[(self.index() + View::ALL.len() - 1) % View::ALL.len()]
     }
@@ -95,7 +101,7 @@ mod tests {
 
     #[test]
     fn other_keys_pick_nothing() {
-        for c in ['0', '6', '9', 'x', 'q', 'O'] {
+        for c in ['0', '7', '9', 'x', 'q', 'O'] {
             assert_eq!(View::from_key(c), None, "{c}");
         }
     }
@@ -111,8 +117,9 @@ mod tests {
     #[test]
     fn tab_and_shift_tab_wrap_round() {
         assert_eq!(View::Overview.next(), View::Hardware);
-        assert_eq!(View::Insights.next(), View::Overview);
-        assert_eq!(View::Overview.prev(), View::Insights);
+        assert_eq!(View::Insights.next(), View::Commands);
+        assert_eq!(View::Commands.next(), View::Overview);
+        assert_eq!(View::Overview.prev(), View::Commands);
         for view in View::ALL {
             assert_eq!(view.next().prev(), view);
         }
