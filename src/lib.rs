@@ -8,6 +8,7 @@
 //! - [`facts`]   small system facts (kernel, uptime, install date) and number formatting.
 //! - [`logo`]    the distro logos (art from fastfetch) and picking one.
 //! - [`widgets`] shared drawing helpers: gauges and label/value rows.
+//! - [`footer`]  the key hints line, which wraps instead of cutting labels.
 //! - [`banner`]  the big "tuxforge" title, styled like zerohour's.
 //! - [`view`]    the five views and their keys.
 //! - [`panel`]   the self-contained cards views are built from, and the card grid.
@@ -21,6 +22,7 @@ pub mod app;
 pub mod banner;
 pub mod config;
 pub mod facts;
+pub mod footer;
 pub mod logo;
 pub mod os;
 pub mod panel;

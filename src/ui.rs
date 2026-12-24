@@ -10,8 +10,9 @@
 //! ┌ System ──────────────┐┌ Usage ───────────────┐
 //! │ cards from the view  ││                      │
 //! └──────────────────────┘└──────────────────────┘
-//!  o h s u i views · t theme · r refresh · / search · x screenshot · q quit
+//!  o overview · h hardware · s software · u updates · i insights · t theme · ...
 //! ```
+//! The footer (footer.rs) wraps onto a second line when its hints don't fit.
 //! plus the theme picker drawn on top when it is open. On a short or narrow window the
 //! title shrinks to one line: "tuxforge" in bold at the start of the tab line. Every colour comes from the theme.
 
@@ -25,6 +26,7 @@ use ratatui::{
 
 use crate::app::{App, Mode};
 use crate::banner;
+use crate::footer;
 use crate::panel::{self, Ctx};
 use crate::privacy::{self, Private};
 use crate::theme::{THEMES, color};
@@ -45,20 +47,33 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     let big_title = banner::fits(area.width, area.height);
     let title_height = if big_title { banner::HEIGHT } else { 0 };
-    let [title, header, body, footer] = Layout::vertical([
-        Constraint::Length(title_height),
-        Constraint::Length(1),
-        Constraint::Min(0),
-        Constraint::Length(1),
-    ])
-    .areas(area);
+    // Title, tab line, cards, and a footer as tall as its wrapped key hints need.
+    let bands = |footer_height: u16| {
+        Layout::vertical([
+            Constraint::Length(title_height),
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(footer_height),
+        ])
+        .areas::<4>(area)
+    };
+
+    // The footer only shows "↓ more" when cards overflow, and that extra item may need
+    // another footer line. So: size the footer without it, check for overflow, and grow the
+    // footer if needed. Growing only shrinks the card area, so the overflow stays true.
+    let mut footer_height = footer::height(app, area.width, false);
+    let more_below = grid(app, bands(footer_height)[2]).more_below;
+    if more_below {
+        footer_height = footer::height(app, area.width, true);
+    }
+    let [title, header, body, footer_area] = bands(footer_height);
 
     if big_title {
         banner::draw(frame, title, theme, &tagline(app));
     }
     draw_header(frame, header, app, !big_title);
     let more_below = draw_body(frame, body, app);
-    draw_footer(frame, footer, app, more_below);
+    footer::draw(frame, footer_area, app, more_below);
 
     if let Mode::ThemePicker { selected, .. } = app.mode {
         draw_picker(frame, selected, app);
@@ -126,13 +141,19 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, with_name: bool) {
     frame.render_widget(Line::from(right).right_aligned(), area);
 }
 
-/// The middle band: the current view's cards. Returns whether some are below the bottom edge.
-fn draw_body(frame: &mut Frame, area: Rect, app: &mut App) -> bool {
+/// Lays out the current view's cards in `area`, keeping the scroll position inside the
+/// number of card rows there are.
+fn grid(app: &mut App, area: Rect) -> panel::Grid {
     // Lay out once to learn the row count, keep the scroll inside it, then lay out for real.
     let sizes: Vec<panel::Size> = app.panels().iter().map(|p| p.size(area)).collect();
     let rows = panel::layout(&sizes, area, 0).rows;
     app.clamp_scroll(rows);
-    let grid = panel::layout(&sizes, area, app.scroll());
+    panel::layout(&sizes, area, app.scroll())
+}
+
+/// The middle band: the current view's cards. Returns whether some are below the bottom edge.
+fn draw_body(frame: &mut Frame, area: Rect, app: &mut App) -> bool {
+    let grid = grid(app, area);
 
     let theme = app.theme;
     let ctx = Ctx {
@@ -157,55 +178,6 @@ fn draw_body(frame: &mut Frame, area: Rect, app: &mut App) -> bool {
         panel.render(frame, inner, &ctx);
     }
     grid.more_below
-}
-
-/// The bottom line: the search being typed, the last message, or the key hints.
-fn draw_footer(frame: &mut Frame, area: Rect, app: &App, more_below: bool) {
-    let theme = app.theme;
-    let key = Style::new().fg(color(theme.accent));
-    let muted = Style::new().fg(color(theme.muted));
-
-    let line = if app.mode == Mode::Search {
-        // A bar after the text stands in for a cursor.
-        Line::from(vec![
-            Span::styled(" /", key),
-            Span::styled(format!("{}▏", app.search), Style::new().fg(color(theme.fg))),
-            Span::styled("  Enter keep · Esc clear", muted),
-        ])
-    } else if let Some(status) = &app.status {
-        Line::styled(format!(" {status}"), Style::new().fg(color(theme.fg)))
-    } else {
-        // Key hints: the key in the accent colour, what it does in muted text.
-        let hints: &[(&str, &str)] = &[
-            ("o h s u i", "views"),
-            ("t", "theme"),
-            ("r", "refresh"),
-            ("/", "search"),
-            ("x", "screenshot"),
-            ("q", "quit"),
-        ];
-        let mut spans = vec![Span::raw(" ")];
-        for (n, (k, what)) in hints.iter().enumerate() {
-            if n > 0 {
-                spans.push(Span::styled(" · ", muted));
-            }
-            spans.push(Span::styled(*k, key));
-            spans.push(Span::styled(format!(" {what}"), muted));
-        }
-        if !app.search.is_empty() {
-            spans.push(Span::styled(format!("   search: {}", app.search), key));
-        }
-        Line::from(spans)
-    };
-    frame.render_widget(line, area);
-
-    // "More below" sits on the right, whatever the left side shows.
-    if more_below {
-        frame.render_widget(
-            Line::styled("↓ more (j/k) ", Style::new().fg(color(theme.warn))).right_aligned(),
-            area,
-        );
-    }
 }
 
 /// The theme picker: a centred box listing every theme, the highlighted one previewed.
@@ -349,6 +321,17 @@ mod tests {
         for t in THEMES {
             assert!(screen.contains(t.name), "{}", t.name);
         }
+    }
+
+    #[test]
+    fn narrow_footer_wraps_and_keeps_every_label() {
+        let screen = render(&mut app(), 70, 20);
+        let rows: Vec<&str> = screen.lines().collect();
+        let footer = rows[rows.len() - 2..].join("\n");
+        assert!(footer.contains("i insights"), "{footer}");
+        assert!(footer.contains("q quit"), "{footer}");
+        // 20 rows can't hold both Overview cards, so "more" shows, on its own terms.
+        assert!(footer.contains("↓ more (j/k)"), "{footer}");
     }
 
     #[test]

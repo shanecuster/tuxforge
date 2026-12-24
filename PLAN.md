@@ -25,6 +25,7 @@ Five views, switched the way zerohour switches between events and stats. Each vi
 | Insights | Most used commands, failed services, orphan packages, last restic backup, and future statistics |
 
 - **Keys:** `o` Overview, `h` Hardware, `s` Software, `u` Updates, `i` Insights (`1`–`5` and `Tab` also work), `t` theme, `r` refresh, `/` search, `x` screenshot mode, `q` quit.
+- **Footer:** labels every key: `o overview · h hardware · s software · u updates · i insights`, then `t theme · r refresh · / search · x screenshot · q quit`. When it doesn't fit on one line it wraps, preferring a break between the view keys and the rest, and never cuts a label. “↓ more (j/k)” is part of the footer and wraps with it, so it can’t cover a hint.
 - **Visuals:** braille history graphs, a per-core heatmap, color-coded gauges and cards that reflow on small terminals.
 - **Screenshot mode:** hides IP and MAC addresses, serial numbers and the hostname.
 - **Logo:** matches the detected distro, with Tux as the fallback.
