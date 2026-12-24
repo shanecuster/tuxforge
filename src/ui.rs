@@ -452,6 +452,7 @@ mod tests {
             ("Repo packages", Card::Repo),
             ("AUR and foreign", Card::Foreign),
             ("Flatpaks", Card::Flatpak),
+            ("Kernel", Card::Kernel),
             ("AppImages", Card::AppImage),
             ("Largest packages", Card::Largest),
             ("Install history", Card::Installs),
@@ -466,7 +467,8 @@ mod tests {
                 assert!(!seen.contains(&bg), "{}: {title}", theme.name);
                 seen.push(bg);
             }
-            // Nothing on this view is about health or load, so no card uses a status colour.
+            // Nothing on this view is about health or load except the Kernel card's reboot
+            // warning, so without one no card uses a status colour.
             // Only the cards are checked: the tabs and footer use the accent, which is
             // green in some themes.
             let width = usize::from(buffer.area.width);
@@ -480,7 +482,9 @@ mod tests {
                         .any(|rgb| c.fg == color(*rgb) || c.bg == color(*rgb))
                 })
                 .count();
-            assert_eq!(status, 0, "{}", theme.name);
+            if crate::updates::reboot_needed().is_none() {
+                assert_eq!(status, 0, "{}", theme.name);
+            }
         }
     }
 

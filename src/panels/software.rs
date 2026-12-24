@@ -1,6 +1,7 @@
-//! The Software view's panels: Repo packages, AUR and foreign, Flatpaks and AppImages.
+//! The Software view's panels: Kernel, Repo packages, AUR and foreign, Flatpaks and
+//! AppImages.
 //!
-//! All four read one [`Software`] snapshot, loaded by a single background task they share
+//! They all read one [`Software`] snapshot, loaded by a single background task they share
 //! (reading ~2,000 package entries and running `pacman -Sl` and `flatpak list` takes a few
 //! hundred milliseconds, too long for the screen to wait). It is read when the view is
 //! first opened and again on `r`.
@@ -27,6 +28,8 @@ use crate::background::Task;
 use crate::facts::format_bytes;
 use crate::mounts::display_point;
 use crate::panel::{Ctx, Panel, Size, card_width};
+use crate::privacy;
+use crate::sw::kernel;
 use crate::sw::pacman::{self, Package};
 use crate::sw::{self, Software};
 use crate::theme::{Card, Rgb, Theme, color};
@@ -38,7 +41,7 @@ use super::lists::*;
 /// Slower machines just show "Reading…" for a moment.
 const FIRST_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// The shared loader: one task, cloned into each of the four panels.
+/// The shared loader: one task, cloned into each of the panels.
 #[derive(Clone, Default)]
 pub struct Loader {
     /// The background job and its last result. The result sits behind an `Arc` because
@@ -91,6 +94,174 @@ fn package_entries<'a>(list: impl Iterator<Item = &'a Package>, search: &str) ->
         })
     })
     .collect()
+}
+
+// ---------------------------------------------------------------------------------------
+// Kernel.
+// ---------------------------------------------------------------------------------------
+
+/// Width of the Kernel card's label column ("Installed").
+const KERNEL_LABEL: usize = 9;
+
+/// The running and installed kernels, the scheduler and the boot parameters, with a
+/// warning when an upgrade has replaced the running kernel.
+pub struct KernelPanel {
+    /// The shared loader.
+    loader: Loader,
+    /// The loaded sched_ext scheduler, if any. Live: one can start or stop at any time.
+    sched_ext: Option<String>,
+    /// The running release when an upgrade has replaced it, as on the Updates view. Live.
+    reboot: Option<String>,
+}
+
+impl KernelPanel {
+    /// A kernel panel reading from `loader`.
+    pub fn new(loader: Loader) -> KernelPanel {
+        KernelPanel {
+            loader,
+            sched_ext: None,
+            reboot: None,
+        }
+    }
+
+    /// The panel's text at `width` columns. `screenshot` hides disk IDs in the boot
+    /// parameters.
+    fn lines(&self, look: Look, screenshot: bool, width: u16) -> Vec<Line<'static>> {
+        let theme = look.theme;
+        let Some(software) = self.loader.value() else {
+            return waiting(theme, &self.loader);
+        };
+        let k = &software.kernel;
+        let mut lines = Vec::new();
+        if let Some(running) = &self.reboot {
+            lines.push(Line::from(vec![
+                bold(theme.warn, "Reboot needed"),
+                word(theme, format!(" · an upgrade replaced {running}")),
+            ]));
+        }
+        // One label with its facts wrapped after it; no facts reads "not available".
+        let mut row = |label: &str, mut items: Vec<Vec<Span<'static>>>, separator: &str| {
+            if items.is_empty() {
+                items.push(vec![word(theme, "not available")]);
+            }
+            lines.extend(widgets::flow(
+                vec![bold(look.card, format!("{label:<KERNEL_LABEL$}  "))],
+                items,
+                word(theme, separator),
+                KERNEL_LABEL + 2,
+                usize::from(width),
+            ));
+        };
+
+        let mut items = Vec::new();
+        if let Some(release) = &k.running {
+            items.push(vec![number(theme, release.clone())]);
+            if let Some(day) = k.built {
+                items.push(vec![word(
+                    theme,
+                    format!("built {}", day.format("%b %-d %Y")),
+                )]);
+            }
+            if let Some(compiler) = &k.options.compiler {
+                items.push(vec![word(theme, compiler.clone())]);
+            }
+            if self.reboot.is_none() {
+                items.push(vec![word(theme, "no reboot needed")]);
+            }
+        }
+        row("Running", items, " · ");
+
+        let items = k
+            .installed
+            .iter()
+            .map(|i| {
+                let mut spans = match (&i.package, &i.version) {
+                    (Some(package), Some(version)) => vec![
+                        Span::styled(package.clone(), Style::new().fg(color(theme.fg))),
+                        word(theme, format!(" {version}")),
+                    ],
+                    _ => vec![Span::styled(
+                        i.release.clone(),
+                        Style::new().fg(color(theme.fg)),
+                    )],
+                };
+                if Some(&i.release) == k.running.as_ref() {
+                    spans.push(word(theme, " (running)"));
+                }
+                spans
+            })
+            .collect();
+        row("Installed", items, " · ");
+
+        let mut items = Vec::new();
+        let own = kernel::default_scheduler(k);
+        if let Some(name) = &self.sched_ext {
+            items.push(vec![
+                number(theme, name.clone()),
+                word(theme, " (sched_ext)"),
+            ]);
+        } else if let Some(own) = own {
+            items.push(vec![number(theme, own), word(theme, " (kernel default)")]);
+            if k.options.sched_ext {
+                items.push(vec![word(theme, "sched_ext off")]);
+            }
+        }
+        if let Some(mode) = kernel::preemption(k) {
+            items.push(vec![word(theme, format!("{mode} preemption"))]);
+        }
+        if let Some(hz) = k.options.hz {
+            items.push(vec![word(theme, format!("{hz} Hz tick"))]);
+        }
+        row("Scheduler", items, " · ");
+
+        let items = k
+            .parameters
+            .iter()
+            .map(|p| {
+                vec![Span::styled(
+                    privacy::boot_parameter(p, screenshot).into_owned(),
+                    Style::new().fg(color(theme.fg)),
+                )]
+            })
+            .collect();
+        row("Boot", items, "  ");
+        lines
+    }
+
+    /// Re-reads the live parts: a few tiny `/sys` files and one folder check.
+    fn sample(&mut self) {
+        self.sched_ext = kernel::sched_ext();
+        self.reboot = crate::updates::reboot_needed();
+    }
+}
+
+impl Panel for KernelPanel {
+    fn title(&self) -> &str {
+        "Kernel"
+    }
+
+    fn card(&self) -> Option<Card> {
+        Some(Card::Kernel)
+    }
+
+    fn size(&self, available: Rect, _search: &str) -> Size {
+        let lines = self.lines(Look::for_measuring(), false, wide_width(available));
+        sized(lines.len(), true)
+    }
+
+    fn refresh(&mut self) {
+        self.loader.refresh();
+        self.sample();
+    }
+
+    fn tick(&mut self) {
+        self.sample();
+    }
+
+    fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
+        let lines = self.lines(ctx.look(), ctx.screenshot, area.width);
+        frame.render_widget(Paragraph::new(lines), area);
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -929,6 +1100,33 @@ mod tests {
                 install((2026, 12, 20), "firefox"),
                 install((2026, 12, 21), "removed-since"),
             ]),
+            kernel: kernel::Kernel {
+                running: Some("7.4.0-2-x".into()),
+                built: chrono::NaiveDate::from_ymd_opt(2026, 12, 23),
+                options: kernel::Options {
+                    compiler: Some("clang 23.1.7".into()),
+                    preemption: Some("full"),
+                    hz: Some(1000),
+                    sched_ext: true,
+                    bore: false,
+                },
+                installed: vec![
+                    kernel::Installed {
+                        release: "7.4.0-2-x".into(),
+                        package: Some("linux-x".into()),
+                        version: Some("7.4.0-2".into()),
+                    },
+                    kernel::Installed {
+                        release: "6.18.69-1-lts".into(),
+                        package: None,
+                        version: None,
+                    },
+                ],
+                parameters: vec![
+                    "quiet".into(),
+                    "root=UUID=29003a3e-9f35-4c16-93e6-7c8df182a648".into(),
+                ],
+            },
         }
     }
 
@@ -938,6 +1136,43 @@ mod tests {
             date,
             name: name.into(),
         }
+    }
+
+    #[test]
+    fn kernel_card_facts_and_reboot_warning() {
+        let theme = &THEMES[0];
+        let look = Look {
+            theme,
+            card: theme.card(Card::Kernel),
+        };
+        let mut panel = KernelPanel::new(loaded(sample()));
+        let t = text(&panel.lines(look, false, 100));
+        assert_eq!(
+            t,
+            "Running    7.4.0-2-x · built Dec 23 2026 · clang 23.1.7 · no reboot needed\n\
+             Installed  linux-x 7.4.0-2 (running) · 6.18.69-1-lts\n\
+             Scheduler  EEVDF (kernel default) · sched_ext off · full preemption · 1000 Hz tick\n\
+             Boot       quiet  root=UUID=29003a3e-9f35-4c16-93e6-7c8df182a648\n"
+        );
+        // A loaded sched_ext scheduler replaces the kernel's own.
+        panel.sched_ext = Some("cosmos".into());
+        let t = text(&panel.lines(look, false, 100));
+        assert!(t.contains("cosmos (sched_ext) · full"), "{t}");
+        assert!(!t.contains("EEVDF"), "{t}");
+        // The warning leads, in the warning colour.
+        panel.reboot = Some("7.4.0-1-x".into());
+        let lines = panel.lines(look, false, 100);
+        assert_eq!(lines[0].spans[0].content, "Reboot needed");
+        assert_eq!(lines[0].spans[0].style.fg, Some(color(theme.warn)));
+        assert!(!text(&lines).contains("no reboot needed"));
+    }
+
+    #[test]
+    fn kernel_card_hides_the_boot_uuid_in_screenshot_mode() {
+        let panel = KernelPanel::new(loaded(sample()));
+        let t = text(&panel.lines(Look::for_measuring(), true, 100));
+        assert!(!t.contains("29003a3e"), "{t}");
+        assert!(t.contains("quiet  root=UUID=••••••••"), "{t}");
     }
 
     #[test]

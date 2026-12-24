@@ -121,6 +121,9 @@ pub enum Card {
     Largest,
     /// The Software view's Install history card (shares the Temperatures slot).
     Installs,
+    /// The Software view's Kernel card: a light tint of the Drives slot, since that view's
+    /// other cards use all six slots (see [`Theme::card`]).
+    Kernel,
     /// The Updates view's Repo updates card (shares the CPU slot).
     RepoUpdates,
     /// The Updates view's AUR updates card (shares the GPUs slot).
@@ -159,7 +162,8 @@ pub enum Card {
 
 impl Card {
     /// Which of the six colour slots in [`Theme::cards`] the card uses. Cards on different
-    /// views share slots; cards on the same view never do.
+    /// views share slots; cards on the same view never do, except that the Kernel card uses
+    /// a tint of its slot.
     pub const fn slot(self) -> usize {
         match self {
             Card::Cpu | Card::Repo | Card::RepoUpdates | Card::Boot | Card::Commands => 0,
@@ -171,7 +175,12 @@ impl Card {
             Card::Memory | Card::Flatpak | Card::FlatpakUpdates | Card::Orphans | Card::Aliases => {
                 2
             }
-            Card::Drives | Card::AppImage | Card::Firmware | Card::Backups | Card::NewCommands => 3,
+            Card::Drives
+            | Card::AppImage
+            | Card::Kernel
+            | Card::Firmware
+            | Card::Backups
+            | Card::NewCommands => 3,
             Card::Network | Card::Largest | Card::Pending | Card::Pacnew | Card::History => 4,
             Card::Temperatures | Card::Installs | Card::Upgrades | Card::Activity => 5,
         }
@@ -456,9 +465,14 @@ pub const THEMES: &[Theme] = &[
 ];
 
 impl Theme {
-    /// The colour of `card`.
+    /// The colour of `card`: its slot's colour, or for the Kernel card (the seventh on its
+    /// view) that colour lightened until it's clearly different in every theme.
     pub fn card(&self, card: Card) -> Rgb {
-        self.cards[card.slot()]
+        let slot = self.cards[card.slot()];
+        match card {
+            Card::Kernel => slot.lerp(Rgb(255, 255, 255), 0.6),
+            _ => slot,
+        }
     }
 
     /// The colour of the category at `index` (its place in the config order); `None` is the
@@ -670,11 +684,13 @@ mod tests {
     #[test]
     fn card_colours_differ_and_never_look_like_status_colours() {
         for t in THEMES {
-            for (i, a) in t.cards.iter().enumerate() {
+            // The six slots, then the Kernel card's tint.
+            let cards: Vec<Rgb> = t.cards.into_iter().chain([t.card(Card::Kernel)]).collect();
+            for (i, a) in cards.iter().enumerate() {
                 // Readable as text and borders on the background.
                 assert!(contrast(*a, t.bg) >= 3.0, "{}: card {i} contrast", t.name);
                 // Clearly different from every other card.
-                for (j, b) in t.cards.iter().enumerate().skip(i + 1) {
+                for (j, b) in cards.iter().enumerate().skip(i + 1) {
                     // 13 is clearly visible; Nord's tight palette needs its two frost blues.
                     assert!(
                         delta_e(*a, *b) >= 13.0,

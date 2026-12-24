@@ -118,7 +118,8 @@ pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Pa
     };
     use crate::panels::overview::{SystemPanel, UsagePanel};
     use crate::panels::software::{
-        AppImagePanel, FlatpakPanel, ForeignPanel, InstallsPanel, LargestPanel, Loader, RepoPanel,
+        AppImagePanel, FlatpakPanel, ForeignPanel, InstallsPanel, KernelPanel, LargestPanel,
+        Loader, RepoPanel,
     };
     use crate::panels::updates::{Checker, HistoryPanel, SourcePanel, StatusPanel};
     use crate::updates::Source;
@@ -150,9 +151,10 @@ pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Pa
             ]
         }
         View::Software => {
-            // One loader shared by the four cards, so the packages are read once.
+            // One loader shared by the cards, so the packages are read once.
             let loader = Loader::new();
             vec![
+                Box::new(KernelPanel::new(loader.clone())),
                 Box::new(RepoPanel::new(loader.clone())),
                 Box::new(ForeignPanel::new(loader.clone())),
                 Box::new(FlatpakPanel::new(loader.clone())),

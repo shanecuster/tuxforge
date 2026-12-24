@@ -1,9 +1,10 @@
-//! Readers for the Software view: installed packages, Flatpaks and AppImages.
+//! Readers for the Software view: the kernel, installed packages, Flatpaks and AppImages.
 //!
 //! - [`pacman`]: repo and foreign (AUR or locally built) packages, read straight from
 //!   pacman's local database, with each package's repo from `pacman -Sl`; and every
 //!   installation in pacman's log, for the install history.
 //! - [`flatpak`]: installed Flatpak apps and the runtime count, from `flatpak list`.
+//! - [`kernel`]: running and installed kernels, scheduler, build options, boot parameters.
 //! - [`appimage`]: AppImages found in the usual folders and in `.desktop` launchers.
 //!
 //! Everything here is slow-ish (a few hundred milliseconds in all), so [`load`] gathers it
@@ -14,6 +15,7 @@
 
 pub mod appimage;
 pub mod flatpak;
+pub mod kernel;
 pub mod pacman;
 
 /// Everything the Software view shows. Each part is `None` when its tool isn't installed
@@ -28,12 +30,16 @@ pub struct Software {
     pub appimages: Vec<appimage::AppImage>,
     /// Package installations from pacman's log, oldest first.
     pub installs: Option<Vec<pacman::Install>>,
+    /// The running and installed kernels.
+    pub kernel: kernel::Kernel,
 }
 
 /// Reads everything. Run it in a background task.
 pub fn load() -> Software {
+    let packages = pacman::installed();
     Software {
-        packages: pacman::installed(),
+        kernel: kernel::load(packages.as_deref()),
+        packages,
         flatpaks: flatpak::installed(),
         appimages: appimage::find_all(),
         installs: pacman::installs(),
