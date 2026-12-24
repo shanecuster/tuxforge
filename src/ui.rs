@@ -423,15 +423,24 @@ mod tests {
                 theme.name
             );
 
+            // The Overview's six cards (two, plus four graphs at this size) all differ.
             let overview = render_buffer(View::Overview, theme);
-            assert_eq!(
-                title_background(&overview, "System"),
-                Some(color(theme.card(Card::Network)))
-            );
-            assert_eq!(
-                title_background(&overview, "Usage"),
-                Some(color(theme.card(Card::Cpu)))
-            );
+            let titles = [
+                ("System", Card::Gpus),
+                ("Usage", Card::Drives),
+                ("CPU history", Card::Cpu),
+                ("RAM history", Card::Memory),
+                ("Network history", Card::Network),
+                ("CPU temperature", Card::Temperatures),
+            ];
+            for (title, card) in titles {
+                assert_eq!(
+                    title_background(&overview, title),
+                    Some(color(theme.card(card))),
+                    "{}: {title}",
+                    theme.name
+                );
+            }
         }
     }
 
@@ -443,6 +452,8 @@ mod tests {
             ("AUR and foreign", Card::Foreign),
             ("Flatpaks", Card::Flatpak),
             ("AppImages", Card::AppImage),
+            ("Largest packages", Card::Largest),
+            ("Install history", Card::Installs),
         ];
         for theme in THEMES {
             let buffer = render_buffer(View::Software, theme);

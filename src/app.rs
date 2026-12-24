@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::{self, Config};
+use crate::history::{History, Shared};
 use crate::os::OsRelease;
 use crate::panel::{self, Panel};
 use crate::privacy;
@@ -54,6 +55,8 @@ pub struct App {
     pub config: Config,
     /// Where `tuxforge.conf` lives; the theme picker saves there.
     config_path: PathBuf,
+    /// Recent CPU, RAM, GPU, network, disk and temperature samples for the graph cards.
+    history: Shared,
     /// Each view's panels, indexed like [`View::ALL`].
     panels: Vec<Vec<Box<dyn Panel>>>,
     /// Whether each view's panels have been refreshed yet (they load on first visit).
@@ -67,10 +70,13 @@ pub struct App {
 impl App {
     /// Builds the app from the loaded settings. `config_path` is where theme changes are saved.
     pub fn new(config: Config, config_path: PathBuf) -> App {
+        // The graphs' history; the first sample sets the counters rates are measured from.
+        let history = History::shared();
+        history.borrow_mut().sample();
         // Each view's panels, built before `config` moves into the struct.
         let panels = View::ALL
             .iter()
-            .map(|&v| panel::for_view(v, &config))
+            .map(|&v| panel::for_view(v, &config, &history))
             .collect();
         let mut app = App {
             view: View::Overview,
@@ -84,6 +90,7 @@ impl App {
             config,
             config_path,
             panels,
+            history,
             loaded: [false; View::ALL.len()],
             scroll: [0; View::ALL.len()],
             should_quit: false,
@@ -109,8 +116,10 @@ impl App {
         self.scroll[at] = self.scroll[at].min(rows.saturating_sub(1));
     }
 
-    /// Called about once a second: lets the visible panels update live data.
+    /// Called about once a second: samples the graphs' history (whatever view is shown, so
+    /// graphs are ready when you switch) and lets the visible panels update live data.
     pub fn tick(&mut self) {
+        self.history.borrow_mut().sample();
         for panel in &mut self.panels[self.view.index()] {
             panel.tick();
         }

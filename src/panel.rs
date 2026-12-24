@@ -11,6 +11,7 @@
 use ratatui::{Frame, layout::Rect};
 
 use crate::config::Config;
+use crate::history::Shared;
 use crate::theme::{Card, Rgb, Theme};
 use crate::view::View;
 use crate::widgets::Look;
@@ -44,6 +45,11 @@ pub struct Size {
     pub height: u16,
     /// `true` = take a whole row to itself, whatever the terminal width.
     pub wide: bool,
+    /// `true` = a graph card that fills the spare height under the other cards. `height`
+    /// is then its minimum. Fill cards go below all the others whatever their place in the
+    /// list, stretch to the bottom of the window, and are the first thing hidden when the
+    /// window is too small (see [`layout`]).
+    pub fill: bool,
 }
 
 impl Default for Size {
@@ -51,6 +57,7 @@ impl Default for Size {
         Size {
             height: 7,
             wide: false,
+            fill: false,
         }
     }
 }
@@ -130,6 +137,7 @@ impl Panel for Placeholder {
         Size {
             height: 6,
             wide: self.wide,
+            fill: false,
         }
     }
 
@@ -154,18 +162,30 @@ impl Panel for Placeholder {
 
 /// The panels that make up `view`, in reading order.
 ///
-/// `config` carries settings some panels need (the public IP switch). Views not built yet
+/// `config` carries settings some panels need (the public IP switch); `history` is the
+/// shared sample history the graph cards draw. Views not built yet
 /// are filled with [`Placeholder`]s; steps 6-7 swap each one for the real panel.
-pub fn for_view(view: View, config: &Config) -> Vec<Box<dyn Panel>> {
+pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Panel>> {
+    use crate::panels::graphs::{GraphPanel, Kind};
     use crate::panels::hardware::{
         CpuPanel, DrivesPanel, GpuPanel, MemoryPanel, NetworkPanel, SensorsPanel,
     };
     use crate::panels::overview::{SystemPanel, UsagePanel};
-    use crate::panels::software::{AppImagePanel, FlatpakPanel, ForeignPanel, Loader, RepoPanel};
+    use crate::panels::software::{
+        AppImagePanel, FlatpakPanel, ForeignPanel, InstallsPanel, LargestPanel, Loader, RepoPanel,
+    };
 
     let list: Vec<Placeholder> = match view {
         View::Overview => {
-            return vec![Box::new(SystemPanel::new()), Box::new(UsagePanel::new())];
+            return vec![
+                Box::new(SystemPanel::new()),
+                Box::new(UsagePanel::new()),
+                // Graphs fill the height below; hidden first in small windows.
+                Box::new(GraphPanel::new(Kind::Cpu, history)),
+                Box::new(GraphPanel::new(Kind::Ram, history)),
+                Box::new(GraphPanel::new(Kind::Network, history)),
+                Box::new(GraphPanel::new(Kind::Temperature, history)),
+            ];
         }
         View::Hardware => {
             return vec![
@@ -175,6 +195,10 @@ pub fn for_view(view: View, config: &Config) -> Vec<Box<dyn Panel>> {
                 Box::new(DrivesPanel::new()),
                 Box::new(NetworkPanel::new(config)),
                 Box::new(SensorsPanel::new()),
+                Box::new(GraphPanel::new(Kind::Cpu, history)),
+                Box::new(GraphPanel::new(Kind::Gpu, history)),
+                Box::new(GraphPanel::new(Kind::Network, history)),
+                Box::new(GraphPanel::new(Kind::Disk, history)),
             ];
         }
         View::Software => {
@@ -184,7 +208,10 @@ pub fn for_view(view: View, config: &Config) -> Vec<Box<dyn Panel>> {
                 Box::new(RepoPanel::new(loader.clone())),
                 Box::new(ForeignPanel::new(loader.clone())),
                 Box::new(FlatpakPanel::new(loader.clone())),
-                Box::new(AppImagePanel::new(loader)),
+                Box::new(AppImagePanel::new(loader.clone())),
+                // Fill cards: under the lists, hidden first in small windows.
+                Box::new(LargestPanel::new(loader.clone())),
+                Box::new(InstallsPanel::new(loader)),
             ];
         }
         View::Updates => vec![
@@ -247,18 +274,27 @@ pub struct Grid {
     pub more_below: bool,
 }
 
+/// The narrowest a fill (graph) card may be before fill cards use more rows.
+pub const MIN_FILL_WIDTH: u16 = 30;
+
 /// Places cards with the given `sizes` into `area`, skipping the first `scroll` rows of cards.
 ///
 /// Cards fill a row left to right until it holds [`columns_for`] of them; a wide card always
 /// gets a row to itself. Cards in a row share its width evenly (so a lone last card spans the
 /// whole row) and the row is as tall as its tallest card. A row that only partly fits at the
 /// bottom is cut short rather than hidden.
+///
+/// Fill cards (graphs) come last, in rows of their own, and share whatever height the other
+/// cards leave, each row getting at least its cards' minimum height. Only whole fill rows
+/// are shown: when even one doesn't fit (a small window, or the view is scrolled), the
+/// graphs are hidden so the other cards keep all the room. Fill cards never count as rows
+/// to scroll to or as "more below".
 pub fn layout(sizes: &[Size], area: Rect, scroll: usize) -> Grid {
-    // Group panel indexes into rows.
+    // Group the normal panels' indexes into rows.
     let columns = usize::from(columns_for(area.width));
     let mut rows: Vec<Vec<usize>> = Vec::new();
     let mut current: Vec<usize> = Vec::new();
-    for (i, size) in sizes.iter().enumerate() {
+    for (i, size) in sizes.iter().enumerate().filter(|(_, s)| !s.fill) {
         if size.wide {
             // Close the open row, then give the wide card its own.
             if !current.is_empty() {
@@ -291,26 +327,73 @@ pub fn layout(sizes: &[Size], area: Rect, scroll: usize) -> Grid {
         if height < wanted {
             more_below = true;
         }
-        // Split the row's width evenly; the last card takes any leftover columns.
-        let count = row.len() as u16;
-        let base = area.width / count;
-        for (n, &i) in row.iter().enumerate() {
-            let n = n as u16;
-            let x = area.x + base * n;
-            let width = if n + 1 == count {
-                area.right() - x
-            } else {
-                base
-            };
-            cards.push((i, Rect::new(x, y, width, height)));
-        }
+        place_row(&mut cards, row, area, y, height);
         y += height;
+    }
+
+    // The fill cards, in the room that's left.
+    let fill: Vec<usize> = (0..sizes.len()).filter(|&i| sizes[i].fill).collect();
+    if !fill.is_empty() && scroll == 0 && !more_below {
+        let fill_rows = fill_rows(&fill, area.width);
+        let mins: Vec<u16> = fill_rows
+            .iter()
+            .map(|row| row.iter().map(|&i| sizes[i].height).max().unwrap_or(0))
+            .collect();
+        // As many whole rows as fit at their minimum height.
+        let room = bottom - y;
+        let mut used = 0;
+        let shown = mins
+            .iter()
+            .take_while(|&&m| {
+                used += m;
+                used <= room
+            })
+            .count();
+        if shown > 0 {
+            // Share the spare height out evenly; the last row takes the leftover rows.
+            let spare = room - mins[..shown].iter().sum::<u16>();
+            let each = spare / shown as u16;
+            for (n, row) in fill_rows[..shown].iter().enumerate() {
+                let mut height = mins[n] + each;
+                if n + 1 == shown {
+                    height = bottom - y;
+                }
+                place_row(&mut cards, row, area, y, height);
+                y += height;
+            }
+        }
     }
 
     Grid {
         cards,
         rows: rows.len(),
         more_below,
+    }
+}
+
+/// Splits the fill cards into rows at `width`: as few rows as the minimum width allows,
+/// with the cards spread evenly (four graphs make 2 + 2, not 3 + 1).
+fn fill_rows(fill: &[usize], width: u16) -> Vec<Vec<usize>> {
+    let max_columns = usize::from((width / MIN_FILL_WIDTH).max(1));
+    let rows = fill.len().div_ceil(max_columns);
+    let per_row = fill.len().div_ceil(rows);
+    fill.chunks(per_row).map(<[usize]>::to_vec).collect()
+}
+
+/// Adds the cards of one `row` at height `y`, splitting `area`'s width evenly (the last
+/// card takes any leftover columns).
+fn place_row(cards: &mut Vec<(usize, Rect)>, row: &[usize], area: Rect, y: u16, height: u16) {
+    let count = row.len() as u16;
+    let base = area.width / count;
+    for (n, &i) in row.iter().enumerate() {
+        let n = n as u16;
+        let x = area.x + base * n;
+        let width = if n + 1 == count {
+            area.right() - x
+        } else {
+            base
+        };
+        cards.push((i, Rect::new(x, y, width, height)));
     }
 }
 
@@ -321,6 +404,7 @@ mod tests {
     /// A normal card of the given height.
     fn card(height: u16) -> Size {
         Size {
+            fill: false,
             height,
             wide: false,
         }
@@ -338,7 +422,12 @@ mod tests {
     fn every_view_has_panels() {
         for view in View::ALL {
             assert!(
-                !for_view(view, &crate::config::Config::default()).is_empty(),
+                !for_view(
+                    view,
+                    &crate::config::Config::default(),
+                    &crate::history::History::shared()
+                )
+                .is_empty(),
                 "{view:?}"
             );
         }
@@ -359,12 +448,64 @@ mod tests {
         assert_eq!(rects[3], Rect::new(0, 7, 120, 4));
     }
 
+    /// A fill (graph) card with the given minimum height.
+    fn graph(height: u16) -> Size {
+        Size {
+            height,
+            wide: false,
+            fill: true,
+        }
+    }
+
+    #[test]
+    fn graphs_fill_the_spare_height_below_the_other_cards() {
+        // 100 wide fits three graphs a row, so four make two rows of two (not 3 + 1).
+        let area = Rect::new(0, 0, 100, 40);
+        let grid = layout(&[graph(6), card(10), graph(6), graph(6), graph(6)], area, 0);
+        assert_eq!(grid.rows, 1);
+        // The normal card comes first even though a graph was listed before it.
+        assert_eq!(grid.cards[0], (1, Rect::new(0, 0, 100, 10)));
+        // 30 rows left, shared by two graph rows of 15.
+        assert_eq!(grid.cards[1], (0, Rect::new(0, 10, 50, 15)));
+        assert_eq!(grid.cards[2], (2, Rect::new(50, 10, 50, 15)));
+        assert_eq!(grid.cards[4].1, Rect::new(50, 25, 50, 15));
+        // 120 wide: all four in one row.
+        let grid = layout(
+            &[card(10), graph(6), graph(6), graph(6), graph(6)],
+            Rect::new(0, 0, 120, 40),
+            0,
+        );
+        assert!(
+            grid.cards[1..]
+                .iter()
+                .all(|&(_, r)| r.y == 10 && r.height == 30)
+        );
+    }
+
+    #[test]
+    fn small_windows_hide_graphs_before_other_cards() {
+        let sizes = [card(10), graph(6), graph(6), graph(6), graph(6)];
+        // 60 wide: two graph rows of two. Room for one row: only the first two show.
+        let grid = layout(&sizes, Rect::new(0, 0, 60, 18), 0);
+        let shown: Vec<usize> = grid.cards.iter().map(|&(i, _)| i).collect();
+        assert_eq!(shown, vec![0, 1, 2]);
+        // No room for any graph: the normal card keeps the space, nothing is "more".
+        let grid = layout(&sizes, Rect::new(0, 0, 60, 12), 0);
+        assert_eq!(grid.cards.len(), 1);
+        assert!(!grid.more_below);
+        // Overflowing normal cards: no graphs.
+        let grid = layout(&[card(10), card(10), graph(3)], Rect::new(0, 0, 30, 15), 0);
+        assert!(grid.cards.iter().all(|&(i, _)| i != 2));
+        assert!(grid.more_below);
+    }
+
     #[test]
     fn a_wide_card_gets_its_own_row() {
         let area = Rect::new(0, 0, 120, 100);
         let wide = Size {
             height: 3,
             wide: true,
+            fill: false,
         };
         let grid = layout(&[card(5), wide, card(5)], area, 0);
         assert_eq!(grid.rows, 3);

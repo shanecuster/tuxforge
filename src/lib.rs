@@ -11,6 +11,8 @@
 //! - [`sw`]      readers for the Software view: pacman packages, Flatpaks, AppImages.
 //! - [`facts`]   small system facts (kernel, uptime, install date) and number formatting.
 //! - [`logo`]    the distro logos (art from fastfetch) and picking one.
+//! - [`history`] one sample a second of CPU, RAM, GPU, network, disk and temperature.
+//! - [`graph`]   braille history charts and smooth bars.
 //! - [`widgets`] shared drawing helpers: gauges and label/value rows.
 //! - [`footer`]  the key hints line, which wraps instead of cutting labels.
 //! - [`banner`]  the big "tuxforge" title, styled like zerohour's.
@@ -28,6 +30,8 @@ pub mod banner;
 pub mod config;
 pub mod facts;
 pub mod footer;
+pub mod graph;
+pub mod history;
 pub mod hw;
 pub mod logo;
 pub mod mounts;

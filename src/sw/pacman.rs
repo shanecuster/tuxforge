@@ -134,6 +134,51 @@ pub fn repo_counts(packages: &[Package]) -> Vec<(String, usize)> {
     list
 }
 
+/// One "installed" entry from pacman's log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Install {
+    /// The day it happened, as (year, month, day) in the log's local time.
+    pub date: (i32, u32, u32),
+    /// The package name.
+    pub name: String,
+}
+
+/// Every package installation in pacman's log, oldest first. Upgrades and removals are
+/// left out; a package installed twice appears twice. `None` when there's no log.
+///
+/// The log (`LogFile` from `pacman-conf`, usually `/var/log/pacman.log`) is readable by
+/// everyone and is a few megabytes at most; it runs in the background task.
+pub fn installs() -> Option<Vec<Install>> {
+    let path = Command::new("pacman-conf")
+        .arg("LogFile")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/var/log/pacman.log".into());
+    let bytes = std::fs::read(path).ok()?;
+    Some(parse_log(&String::from_utf8_lossy(&bytes)))
+}
+
+/// Parses log lines like `[2026-07-18T19:27:48-0400] [ALPM] installed vim (9.1-1)`. Older
+/// pacman wrote `[2019-01-01 12:00]`; only the date at the start is read, so both work.
+fn parse_log(text: &str) -> Vec<Install> {
+    text.lines()
+        .filter_map(|line| {
+            let rest = line.split_once("] [ALPM] installed ")?.1;
+            let name = rest.split_whitespace().next()?.to_string();
+            let date = line.get(1..11)?;
+            let mut parts = date.split('-').map(|p| p.parse::<u32>().ok());
+            let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
+            Some(Install {
+                date: (i32::try_from(year).ok()?, month, day),
+                name,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +235,19 @@ mod tests {
             repo_counts(&list),
             vec![("extra".to_string(), 2), ("core".to_string(), 1)]
         );
+    }
+
+    #[test]
+    fn log_installs_old_and_new_formats() {
+        let log = "[2026-07-18T19:27:48-0400] [ALPM] installed iana-etc (20260530-1)\n\
+[2026-07-19T10:00:00-0400] [ALPM] upgraded vim (9.1-1 -> 9.1-2)\n\
+[2026-07-19T10:00:01-0400] [PACMAN] Running 'pacman -S foo'\n\
+[2019-01-02 12:00] [ALPM] installed foo (1.0-1)\n";
+        let list = parse_log(log);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "iana-etc");
+        assert_eq!(list[0].date, (2026, 7, 18));
+        assert_eq!(list[1].date, (2019, 1, 2));
     }
 
     #[test]

@@ -217,6 +217,7 @@ impl Panel for CpuPanel {
     fn size(&self, available: Rect, _search: &str) -> Size {
         let width = available.width.saturating_sub(CARD_CHROME);
         Size {
+            fill: false,
             height: card_height(self.lines(Look::for_measuring(), width).len()),
             wide: true,
         }
@@ -376,6 +377,7 @@ impl Panel for GpuPanel {
 
     fn size(&self, available: Rect, _search: &str) -> Size {
         Size {
+            fill: false,
             height: card_height(
                 self.lines(Look::for_measuring(), card_width(available))
                     .len(),
@@ -577,6 +579,7 @@ impl Panel for MemoryPanel {
 
     fn size(&self, available: Rect, _search: &str) -> Size {
         Size {
+            fill: false,
             height: card_height(
                 self.lines(Look::for_measuring(), false, card_width(available))
                     .len(),
@@ -828,6 +831,7 @@ impl Panel for DrivesPanel {
     fn size(&self, available: Rect, _search: &str) -> Size {
         let width = available.width.saturating_sub(CARD_CHROME);
         Size {
+            fill: false,
             height: card_height(self.lines(Look::for_measuring(), false, width).len()),
             wide: true,
         }
@@ -1042,6 +1046,7 @@ impl Panel for NetworkPanel {
 
     fn size(&self, available: Rect, _search: &str) -> Size {
         Size {
+            fill: false,
             height: card_height(
                 self.lines(Look::for_measuring(), false, card_width(available))
                     .len(),
@@ -1155,6 +1160,7 @@ impl Panel for SensorsPanel {
 
     fn size(&self, available: Rect, _search: &str) -> Size {
         Size {
+            fill: false,
             height: card_height(
                 self.lines(Look::for_measuring(), card_width(available))
                     .len(),

@@ -91,9 +91,10 @@ pub struct Theme {
     pub cards: [Rgb; 6],
 }
 
-/// The cards that have their own colour. The Overview's System card shares the Network
-/// colour (the two are never on screen together) and its Usage rows use the CPU, Memory
-/// and Drives colours, so the views match.
+/// The cards that have their own colour. Graph cards use the colour of the matching
+/// Hardware card (the CPU graph is the CPU colour). On the Overview, the System card takes
+/// the GPUs colour and Usage the Drives colour, so its six cards all differ; Usage's rows
+/// use the CPU, Memory and Drives colours, so the views match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Card {
     /// The CPU card, and CPU rows elsewhere.
@@ -104,7 +105,7 @@ pub enum Card {
     Memory,
     /// The Drives card, and disk rows elsewhere.
     Drives,
-    /// The Network card, and the Overview's System card.
+    /// The Network card.
     Network,
     /// The Temperatures card.
     Temperatures,
@@ -116,6 +117,10 @@ pub enum Card {
     Flatpak,
     /// The Software view's AppImages card (shares the Drives slot).
     AppImage,
+    /// The Software view's Largest packages card (shares the Network slot).
+    Largest,
+    /// The Software view's Install history card (shares the Temperatures slot).
+    Installs,
 }
 
 impl Card {
@@ -127,8 +132,8 @@ impl Card {
             Card::Gpus | Card::Foreign => 1,
             Card::Memory | Card::Flatpak => 2,
             Card::Drives | Card::AppImage => 3,
-            Card::Network => 4,
-            Card::Temperatures => 5,
+            Card::Network | Card::Largest => 4,
+            Card::Temperatures | Card::Installs => 5,
         }
     }
 

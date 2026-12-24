@@ -1,7 +1,8 @@
 //! Readers for the Software view: installed packages, Flatpaks and AppImages.
 //!
 //! - [`pacman`]: repo and foreign (AUR or locally built) packages, read straight from
-//!   pacman's local database, with each package's repo from `pacman -Sl`.
+//!   pacman's local database, with each package's repo from `pacman -Sl`; and every
+//!   installation in pacman's log, for the install history.
 //! - [`flatpak`]: installed Flatpak apps and the runtime count, from `flatpak list`.
 //! - [`appimage`]: AppImages found in the usual folders and in `.desktop` launchers.
 //!
@@ -25,6 +26,8 @@ pub struct Software {
     pub flatpaks: Option<flatpak::Flatpaks>,
     /// AppImages, in name order (never `None`: no AppImages is just an empty list).
     pub appimages: Vec<appimage::AppImage>,
+    /// Package installations from pacman's log, oldest first.
+    pub installs: Option<Vec<pacman::Install>>,
 }
 
 /// Reads everything. Run it in a background task.
@@ -33,6 +36,7 @@ pub fn load() -> Software {
         packages: pacman::installed(),
         flatpaks: flatpak::installed(),
         appimages: appimage::find_all(),
+        installs: pacman::installs(),
     }
 }
 

@@ -303,6 +303,7 @@ fn package_entries<'a>(list: impl Iterator<Item = &'a Package>, search: &str) ->
 /// A card's height for `lines` lines, and whether it is wide.
 fn sized(lines: usize, wide: bool) -> Size {
     Size {
+        fill: false,
         height: card_height(lines),
         wide,
     }
@@ -413,15 +414,17 @@ impl RepoPanel {
     }
 }
 
-/// The colour of the `index`th of `count` repos in the bar: a gradient from the card
-/// colour to a deep shade of it, so neighbouring repos stay distinct.
-fn repo_shade(look: Look, index: usize, count: usize) -> Rgb {
-    let t = if count > 1 {
-        index as f32 / (count - 1) as f32
+/// The colour of the `index`th repo in the bar. Each repo gets a distinct colour: the
+/// theme's six card colours first (starting with this card's own), then lighter versions
+/// of them. Card colours are never the status green, yellow or red, so neither are these.
+fn repo_shade(look: Look, index: usize, _count: usize) -> Rgb {
+    let theme = look.theme;
+    let base = theme.cards[index % theme.cards.len()];
+    if index < theme.cards.len() {
+        base
     } else {
-        0.0
-    };
-    look.card.lerp(look.theme.bg, 0.6 * t)
+        base.lerp(theme.fg, 0.45)
+    }
 }
 
 /// One bar `width` columns wide split between repos by package count. Every repo with
@@ -759,6 +762,371 @@ impl Panel for AppImagePanel {
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Largest packages.
+// ---------------------------------------------------------------------------------------
+
+/// Most bars the Largest card draws.
+const LARGEST: usize = 10;
+
+/// The biggest installed packages (repo and foreign) as bars. A fill card: it sits under
+/// the lists, takes the spare height, and is hidden first in small windows.
+pub struct LargestPanel {
+    /// The shared loader.
+    loader: Loader,
+}
+
+impl LargestPanel {
+    /// A largest-packages panel reading from `loader`.
+    pub fn new(loader: Loader) -> LargestPanel {
+        LargestPanel { loader }
+    }
+
+    /// The panel's text in `width` × `height`. With a search, only matching packages.
+    fn lines(&self, look: Look, search: &str, width: u16, height: u16) -> Vec<Line<'static>> {
+        let theme = look.theme;
+        let software = self.loader.value();
+        let Some(packages) = software.as_ref().and_then(|s| s.packages.as_ref()) else {
+            return waiting(theme, &self.loader);
+        };
+        let mut biggest: Vec<&Package> = packages
+            .iter()
+            .filter(|p| search.is_empty() || sw::find(&p.name, search).is_some())
+            .collect();
+        biggest.sort_by_key(|p| std::cmp::Reverse(p.size));
+        biggest.truncate(LARGEST.min(usize::from(height)));
+        if biggest.is_empty() {
+            return vec![matches_line(look, 0, search)];
+        }
+        let top = biggest[0].size.max(1) as f64;
+        let name_width = biggest
+            .iter()
+            .map(|p| p.name.chars().count())
+            .max()
+            .unwrap_or(0)
+            .min(usize::from(width) / 3);
+        let sizes: Vec<String> = biggest.iter().map(|p| format_bytes(p.size)).collect();
+        let size_width = sizes.iter().map(String::len).max().unwrap_or(0);
+        // Name, a space, the bar, a space, the size.
+        let bar_width = usize::from(width).saturating_sub(name_width + size_width + 2);
+        let highlight = Style::new()
+            .fg(color(theme.bg))
+            .bg(color(look.card))
+            .add_modifier(Modifier::BOLD);
+        biggest
+            .iter()
+            .zip(sizes)
+            .map(|(p, size)| {
+                let name = widgets::truncate(&p.name, name_width);
+                let hit = sw::find(&name, search);
+                let mut spans = highlighted(
+                    &format!("{name:<name_width$}"),
+                    hit.as_ref(),
+                    Style::new().fg(color(look.card)),
+                    highlight,
+                );
+                spans.push(Span::raw(" "));
+                let bar =
+                    crate::graph::bar(theme, look.card, p.size as f64 / top, bar_width as u16);
+                let drawn: usize = bar.iter().map(Span::width).sum();
+                spans.extend(bar);
+                spans.push(Span::raw(" ".repeat(bar_width - drawn + 1)));
+                spans.push(Span::styled(
+                    format!("{size:>size_width$}"),
+                    Style::new()
+                        .fg(color(theme.fg))
+                        .add_modifier(Modifier::BOLD),
+                ));
+                Line::from(spans)
+            })
+            .collect()
+    }
+}
+
+impl Panel for LargestPanel {
+    fn title(&self) -> &str {
+        "Largest packages"
+    }
+
+    fn card(&self) -> Option<Card> {
+        Some(Card::Largest)
+    }
+
+    fn size(&self, _available: Rect, _search: &str) -> Size {
+        // At least four bars; more as the window allows.
+        Size {
+            height: 6,
+            wide: false,
+            fill: true,
+        }
+    }
+
+    fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
+        let lines = self.lines(ctx.look(), ctx.search, area.width, area.height);
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Install history.
+// ---------------------------------------------------------------------------------------
+
+/// The most months the install chart covers.
+const MAX_MONTHS: usize = 24;
+
+/// Most rows of the "recently installed" list.
+const RECENT: usize = 8;
+
+/// Packages installed per month as a braille bar chart, and the most recent installs.
+/// A fill card, like Largest packages.
+pub struct InstallsPanel {
+    /// The shared loader.
+    loader: Loader,
+}
+
+impl InstallsPanel {
+    /// An install-history panel reading from `loader`.
+    pub fn new(loader: Loader) -> InstallsPanel {
+        InstallsPanel { loader }
+    }
+
+    /// The panel's text in `width` × `height`, as of `today` (year, month, day).
+    fn lines(
+        &self,
+        look: Look,
+        search: &str,
+        width: u16,
+        height: u16,
+        today: (i32, u32, u32),
+    ) -> Vec<Line<'static>> {
+        let theme = look.theme;
+        let software = self.loader.value();
+        let Some(software) = software.as_ref() else {
+            return waiting(theme, &self.loader);
+        };
+        let Some(installs) = software.installs.as_ref().filter(|l| !l.is_empty()) else {
+            return vec![muted(theme, "not available: no pacman log")];
+        };
+        let height = usize::from(height);
+
+        // Installs per month, from the log's first month (or 24 months back) to now.
+        let month_index = |(y, m, _): (i32, u32, u32)| y * 12 + m as i32 - 1;
+        let now = month_index(today);
+        let first = month_index(installs[0].date).max(now - MAX_MONTHS as i32 + 1);
+        let months = usize::try_from(now - first + 1).unwrap_or(1).max(1);
+        let mut counts = vec![0usize; months];
+        for i in installs {
+            let at = month_index(i.date) - first;
+            if let Ok(at) = usize::try_from(at)
+                && at < months
+            {
+                counts[at] += 1;
+            }
+        }
+        let this_month = counts.last().copied().unwrap_or(0);
+        let (fy, fm) = (first.div_euclid(12), first.rem_euclid(12) as u32 + 1);
+        let since = format!("installs since {} {fy}", month_name(fm));
+        let mut lines = summary(
+            theme,
+            &[
+                (counts.iter().sum::<usize>().to_string(), since.as_str()),
+                (this_month.to_string(), "this month"),
+            ],
+            width,
+        );
+
+        // Split the rest: the chart and its month labels, then the recent list when there's
+        // room for at least a heading and two rows under a three-row chart.
+        let rest = height.saturating_sub(lines.len());
+        let recent_rows = if rest >= 3 + 1 + 3 { (rest - 4) / 2 } else { 0 }.min(RECENT);
+        // The list first, so rows it doesn't need go to the chart.
+        let list = if recent_rows > 0 {
+            recent(look, software, installs, search, today, recent_rows, width)
+        } else {
+            Vec::new()
+        };
+        let list_rows = if list.is_empty() { 0 } else { list.len() + 1 };
+        let chart_rows = rest.saturating_sub(1 + list_rows);
+        if chart_rows > 0 {
+            // A square-root scale, so the month the system was installed (often over a
+            // thousand packages) doesn't flatten every other month to nothing.
+            let (samples, starts) = month_columns(&counts, usize::from(width));
+            let samples: Vec<Option<f64>> = samples.into_iter().map(|s| s.map(f64::sqrt)).collect();
+            let top = (counts.iter().copied().max().unwrap_or(1).max(1) as f64).sqrt();
+            lines.extend(crate::graph::braille(
+                theme,
+                look.card,
+                &samples,
+                top,
+                width,
+                chart_rows as u16,
+            ));
+            lines.push(month_labels(
+                theme,
+                first,
+                &starts,
+                &counts,
+                usize::from(width),
+            ));
+        }
+
+        if !list.is_empty() {
+            lines.push(muted(theme, "Recently installed"));
+            lines.extend(list);
+        }
+        lines
+    }
+}
+
+/// The chart's dot columns for monthly `counts` across `width` cells: each month gets an
+/// equal run of columns with a one-column gap, aligned to the right edge. Returns the
+/// samples and the cell where each month starts (for its label).
+fn month_columns(counts: &[usize], width: usize) -> (Vec<Option<f64>>, Vec<usize>) {
+    let dots = width * 2;
+    let per = (dots / counts.len().max(1)).max(1);
+    let lead = dots.saturating_sub(per * counts.len());
+    let mut samples = vec![None; lead];
+    let mut starts = Vec::new();
+    for &n in counts {
+        starts.push(samples.len() / 2);
+        let bar = if per >= 3 { per - 1 } else { per };
+        samples.extend(std::iter::repeat_n(Some(n as f64), bar));
+        samples.extend(std::iter::repeat_n(None, per - bar));
+    }
+    (samples, starts)
+}
+
+/// A line of month names under the chart, each at its month's start cell with its count
+/// when there's room ("Jul 1402"), skipping any that would run into the previous one.
+/// January shows the year instead ("2027").
+fn month_labels(
+    theme: &Theme,
+    first: i32,
+    starts: &[usize],
+    counts: &[usize],
+    width: usize,
+) -> Line<'static> {
+    // Room per month: the distance between starts, less a space.
+    let room = starts
+        .get(1)
+        .map_or(width, |s| s - starts[0])
+        .saturating_sub(1);
+    let mut text = String::new();
+    for (i, &at) in starts.iter().enumerate() {
+        let index = first + i as i32;
+        let month = index.rem_euclid(12) as u32 + 1;
+        let name = if month == 1 {
+            index.div_euclid(12).to_string()
+        } else {
+            month_name(month).to_string()
+        };
+        let with_count = format!("{name} {}", counts[i]);
+        let name = if with_count.len() <= room {
+            with_count
+        } else {
+            name
+        };
+        let used = text.chars().count();
+        // Leave a space after the previous label, and stay inside the width.
+        if (at > used || used == 0) && at + name.len() <= width {
+            text.push_str(&" ".repeat(at - used));
+            text.push_str(&name);
+        }
+    }
+    muted(theme, text)
+}
+
+/// "Jan" for 1, ... "Dec" for 12.
+fn month_name(month: u32) -> &'static str {
+    const NAMES: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    NAMES[(month.clamp(1, 12) - 1) as usize]
+}
+
+/// The most recent installs of packages that are still installed, newest first, each once,
+/// laid out in columns: name, then how long ago.
+fn recent(
+    look: Look,
+    software: &Software,
+    installs: &[pacman::Install],
+    search: &str,
+    today: (i32, u32, u32),
+    rows: usize,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let packages = software.packages.as_deref().unwrap_or(&[]);
+    let installed = |name: &str| packages.iter().find(|p| p.name == name);
+    let mut seen = std::collections::HashSet::new();
+    let entries: Vec<Entry> = installs
+        .iter()
+        .rev()
+        .filter(|i| seen.insert(i.name.as_str()))
+        .filter_map(|i| installed(&i.name).map(|p| (i, p)))
+        .filter_map(|(i, p)| {
+            let hit = sw::find(&p.name, search);
+            (search.is_empty() || hit.is_some()).then(|| Entry {
+                name: p.name.clone(),
+                hit,
+                detail: ago(i.date, today),
+                dim: !p.explicit,
+            })
+        })
+        .take(rows * 3)
+        .collect();
+    if entries.is_empty() {
+        return vec![matches_line(look, 0, search)];
+    }
+    columns(look, &entries, width, rows).0
+}
+
+/// How long ago `date` was, from `today`: "today", "yesterday", "5 days ago", "Nov 4".
+fn ago(date: (i32, u32, u32), today: (i32, u32, u32)) -> String {
+    use chrono::NaiveDate;
+    let day = |(y, m, d): (i32, u32, u32)| NaiveDate::from_ymd_opt(y, m, d);
+    match (day(date), day(today)) {
+        (Some(then), Some(now)) => match (now - then).num_days() {
+            0 => "today".into(),
+            1 => "yesterday".into(),
+            n @ 2..=13 => format!("{n} days ago"),
+            _ if date.0 == today.0 => format!("{} {}", month_name(date.1), date.2),
+            _ => format!("{} {} {}", month_name(date.1), date.2, date.0),
+        },
+        _ => String::new(),
+    }
+}
+
+/// Today's date in local time, as (year, month, day).
+fn today() -> (i32, u32, u32) {
+    use chrono::Datelike;
+    let now = chrono::Local::now().date_naive();
+    (now.year(), now.month(), now.day())
+}
+
+impl Panel for InstallsPanel {
+    fn title(&self) -> &str {
+        "Install history"
+    }
+
+    fn card(&self) -> Option<Card> {
+        Some(Card::Installs)
+    }
+
+    fn size(&self, _available: Rect, _search: &str) -> Size {
+        // The summary, a three-row chart and its month labels.
+        Size {
+            height: 7,
+            wide: false,
+            fill: true,
+        }
+    }
+
+    fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
+        let lines = self.lines(ctx.look(), ctx.search, area.width, area.height, today());
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -812,7 +1180,90 @@ mod tests {
                 path: "/opt/Sengi-1.8.0.AppImage".into(),
                 size: 10,
             }],
+            installs: Some(vec![
+                install((2026, 10, 3), "glibc"),
+                install((2026, 12, 1), "vim"),
+                install((2026, 12, 20), "firefox"),
+                install((2026, 12, 21), "removed-since"),
+            ]),
         }
+    }
+
+    /// A log entry for tests.
+    fn install(date: (i32, u32, u32), name: &str) -> pacman::Install {
+        pacman::Install {
+            date,
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn largest_packages_are_bars_biggest_first() {
+        let mut software = sample();
+        if let Some(p) = software.packages.as_mut() {
+            p[1].size = 4 << 20; // glibc is the biggest
+        }
+        let panel = LargestPanel::new(loaded(software));
+        let lines = panel.lines(Look::for_measuring(), "", 50, 10);
+        let t = text(&lines);
+        assert_eq!(lines.len(), 4, "{t}");
+        assert!(t.starts_with("glibc"), "{t}");
+        assert!(t.lines().next().unwrap().contains("█"), "{t}");
+        // Every line is exactly the card's width.
+        assert!(lines.iter().all(|l| l.width() == 50), "{t}");
+        // The height limits how many bars, and search filters them.
+        assert_eq!(panel.lines(Look::for_measuring(), "", 50, 2).len(), 2);
+        assert!(text(&panel.lines(Look::for_measuring(), "vim", 50, 10)).starts_with("vim"));
+    }
+
+    #[test]
+    fn install_history_counts_months_and_lists_recent_installs() {
+        let panel = InstallsPanel::new(loaded(sample()));
+        let lines = panel.lines(Look::for_measuring(), "", 60, 14, (2026, 12, 23));
+        let t = text(&lines);
+        assert!(
+            t.starts_with("4 installs since Oct 2026 · 3 this month"),
+            "{t}"
+        );
+        assert!(
+            t.contains("Oct 1") && t.contains("Nov 0") && t.contains("Dec 3"),
+            "{t}"
+        );
+        assert!(t.contains("Recently installed"), "{t}");
+        // Newest first; packages no longer installed are left out.
+        assert!(t.contains("firefox 3 days ago"), "{t}");
+        assert!(!t.contains("removed-since"), "{t}");
+        assert_eq!(lines.len(), 14, "{t}");
+        // A short card keeps just the chart.
+        let short = text(&panel.lines(Look::for_measuring(), "", 60, 5, (2026, 12, 23)));
+        assert!(!short.contains("Recently"), "{short}");
+    }
+
+    #[test]
+    fn months_get_equal_columns_and_dates_read_naturally() {
+        let (samples, starts) = month_columns(&[1, 2, 3], 6);
+        assert_eq!(samples.len(), 12);
+        assert_eq!(starts, vec![0, 2, 4]);
+        // Four dot columns per month: three for the bar, one gap.
+        assert_eq!(samples[3], None);
+        assert_eq!(ago((2026, 12, 23), (2026, 12, 23)), "today");
+        assert_eq!(ago((2026, 12, 22), (2026, 12, 23)), "yesterday");
+        assert_eq!(ago((2026, 11, 4), (2026, 12, 23)), "Nov 4");
+        assert_eq!(ago((2025, 11, 4), (2026, 12, 23)), "Nov 4 2025");
+    }
+
+    #[test]
+    fn repo_colours_are_all_different() {
+        let theme = &THEMES[0];
+        let look = Look {
+            theme,
+            card: theme.card(Card::Repo),
+        };
+        let colours: Vec<Rgb> = (0..8).map(|i| repo_shade(look, i, 8)).collect();
+        for (i, a) in colours.iter().enumerate() {
+            assert!(colours[i + 1..].iter().all(|b| b != a), "{i}");
+        }
+        assert_eq!(colours[0], look.card);
     }
 
     /// The plain text of `lines`.

@@ -125,9 +125,10 @@ impl Panel for SystemPanel {
         "System"
     }
 
-    /// The System card shares the Network colour (they never share a view).
+    /// The System card takes the GPUs colour, the one slot the Overview's graphs leave
+    /// free besides Drives (Usage), so all six Overview cards differ.
     fn card(&self) -> Option<Card> {
-        Some(Card::Network)
+        Some(Card::Gpus)
     }
 
     /// Full width. As tall as the large logo when the window has room for it and the Usage
@@ -146,6 +147,7 @@ impl Panel for SystemPanel {
         Size {
             height: rows + 2,
             wide: true,
+            fill: false,
         }
     }
 
@@ -285,9 +287,10 @@ impl Panel for UsagePanel {
         "Usage"
     }
 
-    /// The card's border is the CPU colour; its rows use CPU, Memory and Drives colours.
+    /// The card's border is the Drives colour (the CPU and RAM graphs below have the CPU
+    /// and Memory colours); its rows use the CPU, Memory and Drives colours.
     fn card(&self) -> Option<Card> {
-        Some(Card::Cpu)
+        Some(Card::Drives)
     }
 
     /// Full width; one row each for CPU and RAM, a blank row, then one per disk.
@@ -296,6 +299,7 @@ impl Panel for UsagePanel {
         Size {
             height: 2 + 2 + 1 + disks,
             wide: true,
+            fill: false,
         }
     }
 
