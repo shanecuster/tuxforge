@@ -3,5 +3,7 @@
 
 pub mod graphs;
 pub mod hardware;
+pub mod lists;
 pub mod overview;
 pub mod software;
+pub mod updates;

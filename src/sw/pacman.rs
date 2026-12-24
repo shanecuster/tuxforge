@@ -149,6 +149,12 @@ pub struct Install {
 /// The log (`LogFile` from `pacman-conf`, usually `/var/log/pacman.log`) is readable by
 /// everyone and is a few megabytes at most; it runs in the background task.
 pub fn installs() -> Option<Vec<Install>> {
+    Some(parse_log(&read_log()?))
+}
+
+/// pacman's log as text: `LogFile` from `pacman-conf`, else `/var/log/pacman.log`. `None`
+/// when there's no log (not a pacman system).
+pub fn read_log() -> Option<String> {
     let path = Command::new("pacman-conf")
         .arg("LogFile")
         .output()
@@ -158,7 +164,56 @@ pub fn installs() -> Option<Vec<Install>> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/var/log/pacman.log".into());
     let bytes = std::fs::read(path).ok()?;
-    Some(parse_log(&String::from_utf8_lossy(&bytes)))
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The (year, month, day) at the start of a log line ("[2026-07-18T..." or "[2019-01-02 ...").
+fn line_date(line: &str) -> Option<(i32, u32, u32)> {
+    let date = line.get(1..11)?;
+    let mut parts = date.split('-').map(|p| p.parse::<u32>().ok());
+    let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
+    Some((i32::try_from(year).ok()?, month, day))
+}
+
+/// One package upgrade from pacman's log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upgrade {
+    /// The day it happened, as (year, month, day).
+    pub date: (i32, u32, u32),
+    /// The package name.
+    pub name: String,
+    /// The version before.
+    pub old: String,
+    /// The version after.
+    pub new: String,
+}
+
+/// Every upgrade in the log, oldest first, from lines like
+/// `[2026-12-23T14:40:14-0500] [ALPM] upgraded vim (9.1-1 -> 9.1-2)`.
+pub fn upgrades(log: &str) -> Vec<Upgrade> {
+    log.lines()
+        .filter_map(|line| {
+            let rest = line.split_once("] [ALPM] upgraded ")?.1;
+            let (name, versions) = rest.split_once(" (")?;
+            let (old, new) = versions.trim_end_matches(')').split_once(" -> ")?;
+            Some(Upgrade {
+                date: line_date(line)?,
+                name: name.to_string(),
+                old: old.to_string(),
+                new: new.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// When the last full system upgrade (`pacman -Syu`, or an AUR helper doing one) started:
+/// the date and the "HH:MM" time from its log line.
+pub fn last_full_upgrade(log: &str) -> Option<((i32, u32, u32), String)> {
+    let line = log
+        .lines()
+        .rev()
+        .find(|l| l.contains("] [PACMAN] starting full system upgrade"))?;
+    Some((line_date(line)?, line.get(12..17)?.to_string()))
 }
 
 /// Parses log lines like `[2026-07-18T19:27:48-0400] [ALPM] installed vim (9.1-1)`. Older
@@ -168,11 +223,8 @@ fn parse_log(text: &str) -> Vec<Install> {
         .filter_map(|line| {
             let rest = line.split_once("] [ALPM] installed ")?.1;
             let name = rest.split_whitespace().next()?.to_string();
-            let date = line.get(1..11)?;
-            let mut parts = date.split('-').map(|p| p.parse::<u32>().ok());
-            let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
             Some(Install {
-                date: (i32::try_from(year).ok()?, month, day),
+                date: line_date(line)?,
                 name,
             })
         })
@@ -248,6 +300,25 @@ mod tests {
         assert_eq!(list[0].name, "iana-etc");
         assert_eq!(list[0].date, (2026, 7, 18));
         assert_eq!(list[1].date, (2019, 1, 2));
+    }
+
+    #[test]
+    fn upgrades_and_the_last_full_upgrade() {
+        let log = "[2026-12-21T09:00:00-0500] [PACMAN] starting full system upgrade\n\
+[2026-12-21T09:00:05-0500] [ALPM] upgraded vim (9.1-1 -> 9.1-2)\n\
+[2026-12-23T14:40:09-0500] [PACMAN] starting full system upgrade\n\
+[2026-12-23T14:40:14-0500] [ALPM] upgraded lib32-glib2 (2.90.2-1 -> 2.90.3-1)\n";
+        let list = upgrades(log);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "vim");
+        assert_eq!(list[0].old, "9.1-1");
+        assert_eq!(list[1].new, "2.90.3-1");
+        assert_eq!(list[1].date, (2026, 12, 23));
+        assert_eq!(
+            last_full_upgrade(log),
+            Some(((2026, 12, 23), "14:40".to_string()))
+        );
+        assert_eq!(last_full_upgrade("nothing"), None);
     }
 
     #[test]

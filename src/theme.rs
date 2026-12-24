@@ -121,6 +121,18 @@ pub enum Card {
     Largest,
     /// The Software view's Install history card (shares the Temperatures slot).
     Installs,
+    /// The Updates view's Repo updates card (shares the CPU slot).
+    RepoUpdates,
+    /// The Updates view's AUR updates card (shares the GPUs slot).
+    AurUpdates,
+    /// The Updates view's Flatpak updates card (shares the Memory slot).
+    FlatpakUpdates,
+    /// The Updates view's Firmware card (shares the Drives slot).
+    Firmware,
+    /// The Updates view's Status card (shares the Network slot).
+    Pending,
+    /// The Updates view's Upgrade history card (shares the Temperatures slot).
+    Upgrades,
 }
 
 impl Card {
@@ -128,12 +140,12 @@ impl Card {
     /// views share slots; cards on the same view never do.
     pub const fn slot(self) -> usize {
         match self {
-            Card::Cpu | Card::Repo => 0,
-            Card::Gpus | Card::Foreign => 1,
-            Card::Memory | Card::Flatpak => 2,
-            Card::Drives | Card::AppImage => 3,
-            Card::Network | Card::Largest => 4,
-            Card::Temperatures | Card::Installs => 5,
+            Card::Cpu | Card::Repo | Card::RepoUpdates => 0,
+            Card::Gpus | Card::Foreign | Card::AurUpdates => 1,
+            Card::Memory | Card::Flatpak | Card::FlatpakUpdates => 2,
+            Card::Drives | Card::AppImage | Card::Firmware => 3,
+            Card::Network | Card::Largest | Card::Pending => 4,
+            Card::Temperatures | Card::Installs | Card::Upgrades => 5,
         }
     }
 

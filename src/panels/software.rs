@@ -15,7 +15,6 @@
 //! notes are muted. Packages installed only as dependencies are shown in a dimmer shade of
 //! the card colour.
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use ratatui::Frame;
@@ -27,31 +26,17 @@ use ratatui::widgets::Paragraph;
 use crate::background::Task;
 use crate::facts::format_bytes;
 use crate::mounts::display_point;
-use crate::panel::{CARD_CHROME, Ctx, Panel, Size, card_height, card_width};
+use crate::panel::{Ctx, Panel, Size, card_width};
 use crate::sw::pacman::{self, Package};
 use crate::sw::{self, Software};
 use crate::theme::{Card, Rgb, Theme, color};
 use crate::widgets::{self, Look};
 
+use super::lists::*;
+
 /// How long the first visit waits for the data, so the first frame is usually complete.
 /// Slower machines just show "Reading…" for a moment.
 const FIRST_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
-
-/// List rows a card shows without a search (the rest are counted in a "+ N more" line).
-const ROWS: usize = 12;
-
-/// List rows a card shows while searching.
-const SEARCH_ROWS: usize = 20;
-
-/// Space between columns of a list.
-const COLUMN_GAP: usize = 3;
-
-/// The widest a list column gets, so long names don't make one huge column.
-const MAX_COLUMN: usize = 46;
-
-/// The narrowest a column gets when a list is squeezed into two columns (longer names and
-/// versions are then cut with "…").
-const MIN_COLUMN: usize = 28;
 
 /// The shared loader: one task, cloned into each of the four panels.
 #[derive(Clone, Default)]
@@ -85,179 +70,6 @@ impl Loader {
     }
 }
 
-// ---------------------------------------------------------------------------------------
-// Shared drawing helpers.
-// ---------------------------------------------------------------------------------------
-
-/// A muted line of text.
-fn muted(theme: &Theme, text: impl Into<String>) -> Line<'static> {
-    Line::styled(text.into(), Style::new().fg(color(theme.muted)))
-}
-
-/// A number in bold normal text, for summary lines.
-fn number(theme: &Theme, text: impl Into<String>) -> Span<'static> {
-    Span::styled(
-        text.into(),
-        Style::new()
-            .fg(color(theme.fg))
-            .add_modifier(Modifier::BOLD),
-    )
-}
-
-/// A word in muted text, for summary lines.
-fn word(theme: &Theme, text: impl Into<String>) -> Span<'static> {
-    Span::styled(text.into(), Style::new().fg(color(theme.muted)))
-}
-
-/// A summary line of (number, word) pairs: "2086 packages · 283 explicit · 9.1 GiB",
-/// wrapped to `width`.
-fn summary(theme: &Theme, pairs: &[(String, &str)], width: u16) -> Vec<Line<'static>> {
-    let items = pairs
-        .iter()
-        .map(|(n, w)| {
-            let mut spans = vec![number(theme, n.clone())];
-            if !w.is_empty() {
-                spans.push(word(theme, format!(" {w}")));
-            }
-            spans
-        })
-        .collect();
-    widgets::flow(Vec::new(), items, word(theme, " · "), 0, usize::from(width))
-}
-
-/// One entry in a list: a name (perhaps with a highlighted match) and a muted detail.
-struct Entry {
-    /// The name, in the card colour.
-    name: String,
-    /// The part of `name` the search matched, as a byte range.
-    hit: Option<Range<usize>>,
-    /// Text after the name, e.g. the version.
-    detail: String,
-    /// A dimmer name: installed only as a dependency.
-    dim: bool,
-}
-
-impl Entry {
-    /// Columns the entry needs: name, a space, detail.
-    fn width(&self) -> usize {
-        let detail = self.detail.chars().count();
-        self.name.chars().count() + if detail > 0 { 1 + detail } else { 0 }
-    }
-}
-
-/// `text` as spans in `base` style, with the `hit` range in `highlight` style.
-fn highlighted(
-    text: &str,
-    hit: Option<&Range<usize>>,
-    base: Style,
-    highlight: Style,
-) -> Vec<Span<'static>> {
-    match hit {
-        Some(r) if r.end <= text.len() => vec![
-            Span::styled(text[..r.start].to_string(), base),
-            Span::styled(text[r.clone()].to_string(), highlight),
-            Span::styled(text[r.end..].to_string(), base),
-        ],
-        _ => vec![Span::styled(text.to_string(), base)],
-    }
-}
-
-/// Lays `entries` out in columns across `width`, filling each column top to bottom
-/// (so an alphabetical list reads down), using at most `max_rows` rows. Returns the lines
-/// and how many entries didn't fit.
-fn columns(
-    look: Look,
-    entries: &[Entry],
-    width: u16,
-    max_rows: usize,
-) -> (Vec<Line<'static>>, usize) {
-    let theme = look.theme;
-    if entries.is_empty() {
-        return (Vec::new(), 0);
-    }
-    let width = usize::from(width);
-    // Every column is as wide as the widest entry (capped), so they line up.
-    let column = entries
-        .iter()
-        .map(Entry::width)
-        .max()
-        .unwrap_or(1)
-        .min(MAX_COLUMN)
-        .min(width.max(1));
-    let mut count = ((width + COLUMN_GAP) / (column + COLUMN_GAP)).max(1);
-    // One long entry shouldn't leave a whole list in one column when two would fit if
-    // the longest entries were cut a little.
-    let mut column = column;
-    if count == 1 && entries.len() > 1 && width >= 2 * MIN_COLUMN + COLUMN_GAP {
-        count = 2;
-        column = (width - COLUMN_GAP) / 2;
-    }
-    let rows = entries.len().div_ceil(count).min(max_rows);
-    let shown = (rows * count).min(entries.len());
-
-    let name_style = |dim: bool| {
-        let rgb = if dim {
-            look.card.lerp(theme.bg, 0.4)
-        } else {
-            look.card
-        };
-        Style::new().fg(color(rgb))
-    };
-    let highlight = Style::new()
-        .fg(color(theme.bg))
-        .bg(color(look.card))
-        .add_modifier(Modifier::BOLD);
-    let detail_style = Style::new().fg(color(theme.muted));
-
-    let mut lines = Vec::new();
-    for row in 0..rows {
-        let mut spans = Vec::new();
-        for col in 0..count {
-            let Some(entry) = entries[..shown].get(col * rows + row) else {
-                break;
-            };
-            if col > 0 {
-                spans.push(Span::raw(" ".repeat(COLUMN_GAP)));
-            }
-            // A name too long for the column is cut; the match highlight is then dropped
-            // if it falls in the cut part.
-            let name_room = column.min(entry.name.chars().count());
-            let name = widgets::truncate(&entry.name, name_room);
-            let hit = if name == entry.name {
-                entry.hit.as_ref()
-            } else {
-                // The kept part is everything before the "…".
-                let kept = name.len() - '…'.len_utf8();
-                entry.hit.as_ref().filter(|r| r.end <= kept)
-            };
-            spans.extend(highlighted(&name, hit, name_style(entry.dim), highlight));
-            let used = name.chars().count();
-            let room = column.saturating_sub(used + 1);
-            let detail = if entry.detail.is_empty() || room == 0 {
-                String::new()
-            } else {
-                format!(" {}", widgets::truncate(&entry.detail, room))
-            };
-            let pad = column.saturating_sub(used + detail.chars().count());
-            spans.push(Span::styled(detail, detail_style));
-            // Pad every column but the last, so the next one starts in line.
-            if col + 1 < count {
-                spans.push(Span::raw(" ".repeat(pad)));
-            }
-        }
-        lines.push(Line::from(spans));
-    }
-    (lines, entries.len() - shown)
-}
-
-/// The lines under a list: "+ N more", with a hint to search when not searching.
-fn more_line(theme: &Theme, hidden: usize, searching: bool) -> Option<Line<'static>> {
-    (hidden > 0).then(|| {
-        let hint = if searching { "" } else { " · / to search" };
-        muted(theme, format!("+ {hidden} more{hint}"))
-    })
-}
-
 /// What a card shows while the first read is still running, or when its tool is missing.
 fn waiting(theme: &Theme, loader: &Loader) -> Vec<Line<'static>> {
     if loader.task.running_for().is_some() {
@@ -265,25 +77,6 @@ fn waiting(theme: &Theme, loader: &Loader) -> Vec<Line<'static>> {
     } else {
         vec![muted(theme, "not available")]
     }
-}
-
-/// The search line for a card: "3 matches for "fire"" or "No matches for "fire"".
-fn matches_line(look: Look, found: usize, search: &str) -> Line<'static> {
-    let theme = look.theme;
-    if found == 0 {
-        return muted(theme, format!("No matches for \"{search}\""));
-    }
-    let noun = if found == 1 { "match" } else { "matches" };
-    Line::from(vec![
-        number(theme, found.to_string()),
-        word(theme, format!(" {noun} for ")),
-        Span::styled(
-            format!("\"{search}\""),
-            Style::new()
-                .fg(color(look.card))
-                .add_modifier(Modifier::BOLD),
-        ),
-    ])
 }
 
 /// Packages as list entries, versions as details. With a search, only matches.
@@ -298,20 +91,6 @@ fn package_entries<'a>(list: impl Iterator<Item = &'a Package>, search: &str) ->
         })
     })
     .collect()
-}
-
-/// A card's height for `lines` lines, and whether it is wide.
-fn sized(lines: usize, wide: bool) -> Size {
-    Size {
-        fill: false,
-        height: card_height(lines),
-        wide,
-    }
-}
-
-/// The inside width of a wide card in `available`.
-fn wide_width(available: Rect) -> u16 {
-    available.width.saturating_sub(CARD_CHROME)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -533,24 +312,6 @@ impl ForeignPanel {
         );
         lines
     }
-}
-
-/// Adds a list to `lines`: under a match count while searching, capped, with "+ N more".
-fn list_with_search(
-    look: Look,
-    lines: &mut Vec<Line<'static>>,
-    entries: Vec<Entry>,
-    search: &str,
-    width: u16,
-) {
-    let searching = !search.is_empty();
-    if searching {
-        lines.push(matches_line(look, entries.len(), search));
-    }
-    let max_rows = if searching { SEARCH_ROWS } else { ROWS };
-    let (list, hidden) = columns(look, &entries, width, max_rows);
-    lines.extend(list);
-    lines.extend(more_line(look.theme, hidden, searching));
 }
 
 impl Panel for ForeignPanel {
@@ -978,24 +739,6 @@ impl InstallsPanel {
     }
 }
 
-/// The chart's dot columns for monthly `counts` across `width` cells: each month gets an
-/// equal run of columns with a one-column gap, aligned to the right edge. Returns the
-/// samples and the cell where each month starts (for its label).
-fn month_columns(counts: &[usize], width: usize) -> (Vec<Option<f64>>, Vec<usize>) {
-    let dots = width * 2;
-    let per = (dots / counts.len().max(1)).max(1);
-    let lead = dots.saturating_sub(per * counts.len());
-    let mut samples = vec![None; lead];
-    let mut starts = Vec::new();
-    for &n in counts {
-        starts.push(samples.len() / 2);
-        let bar = if per >= 3 { per - 1 } else { per };
-        samples.extend(std::iter::repeat_n(Some(n as f64), bar));
-        samples.extend(std::iter::repeat_n(None, per - bar));
-    }
-    (samples, starts)
-}
-
 /// A line of month names under the chart, each at its month's start cell with its count
 /// when there's room ("Jul 1402"), skipping any that would run into the previous one.
 /// January shows the year instead ("2027").
@@ -1037,7 +780,7 @@ fn month_labels(
 }
 
 /// "Jan" for 1, ... "Dec" for 12.
-fn month_name(month: u32) -> &'static str {
+pub(crate) fn month_name(month: u32) -> &'static str {
     const NAMES: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
@@ -1081,7 +824,7 @@ fn recent(
 }
 
 /// How long ago `date` was, from `today`: "today", "yesterday", "5 days ago", "Nov 4".
-fn ago(date: (i32, u32, u32), today: (i32, u32, u32)) -> String {
+pub(crate) fn ago(date: (i32, u32, u32), today: (i32, u32, u32)) -> String {
     use chrono::NaiveDate;
     let day = |(y, m, d): (i32, u32, u32)| NaiveDate::from_ymd_opt(y, m, d);
     match (day(date), day(today)) {
@@ -1097,7 +840,7 @@ fn ago(date: (i32, u32, u32), today: (i32, u32, u32)) -> String {
 }
 
 /// Today's date in local time, as (year, month, day).
-fn today() -> (i32, u32, u32) {
+pub(crate) fn today() -> (i32, u32, u32) {
     use chrono::Datelike;
     let now = chrono::Local::now().date_naive();
     (now.year(), now.month(), now.day())

@@ -164,7 +164,7 @@ impl Panel for Placeholder {
 ///
 /// `config` carries settings some panels need (the public IP switch); `history` is the
 /// shared sample history the graph cards draw. Views not built yet
-/// are filled with [`Placeholder`]s; steps 6-7 swap each one for the real panel.
+/// are filled with [`Placeholder`]s; step 7 swap each one for the real panel.
 pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Panel>> {
     use crate::panels::graphs::{GraphPanel, Kind};
     use crate::panels::hardware::{
@@ -174,6 +174,8 @@ pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Pa
     use crate::panels::software::{
         AppImagePanel, FlatpakPanel, ForeignPanel, InstallsPanel, LargestPanel, Loader, RepoPanel,
     };
+    use crate::panels::updates::{Checker, HistoryPanel, SourcePanel, StatusPanel};
+    use crate::updates::Source;
 
     let list: Vec<Placeholder> = match view {
         View::Overview => {
@@ -214,10 +216,19 @@ pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Pa
                 Box::new(InstallsPanel::new(loader)),
             ];
         }
-        View::Updates => vec![
-            Placeholder::new("Packages", "Pending repo, AUR and Flatpak updates.", 6),
-            Placeholder::new("Firmware", "Pending firmware updates from fwupd.", 6),
-        ],
+        View::Updates => {
+            // One checker shared by the cards, so each source is checked once.
+            let checker = Checker::new();
+            return vec![
+                Box::new(StatusPanel::new(checker.clone())),
+                Box::new(SourcePanel::new(Source::Repo, checker.clone())),
+                Box::new(SourcePanel::new(Source::Aur, checker.clone())),
+                Box::new(SourcePanel::new(Source::Flatpak, checker.clone())),
+                Box::new(SourcePanel::new(Source::Firmware, checker.clone())),
+                // Fill card: under the others, hidden first in small windows.
+                Box::new(HistoryPanel::new(checker)),
+            ];
+        }
         View::Insights => vec![
             Placeholder::new("Top commands", "Most used commands from fish and bash.", 7),
             Placeholder::new("Failed services", "systemd units in a failed state.", 7),
