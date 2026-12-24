@@ -2,7 +2,8 @@
 
 ## Distro logo art
 
-The ASCII logos in `src/logos/` (CachyOS and Tux, large and small) come from
+The ASCII logos in `src/logos/` (CachyOS, Debian, Ubuntu, Fedora, openSUSE
+and Tux, large and small) come from
 [fastfetch](https://github.com/fastfetch-cli/fastfetch), version 2.73.1. The characters
 are unchanged; fastfetch's colours were replaced with `$1`/`$2`/`$3` markers so the logos
 follow tuxforge's theme. fastfetch is MIT licensed:

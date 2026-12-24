@@ -1,8 +1,8 @@
 //! Readers for the Software view: the kernel, installed packages, Flatpaks and AppImages.
 //!
-//! - [`pacman`]: repo and foreign (AUR or locally built) packages, read straight from
-//!   pacman's local database, with each package's repo from `pacman -Sl`; and every
-//!   installation in pacman's log, for the install history.
+//! - [`manager`]: the distro's package manager: installed packages and the repo each comes
+//!   from, the install history, orphans and updates. [`pacman`], [`apt`], [`dnf`] and
+//!   [`zypper`] do the work ([`rpm`] is what the last two share).
 //! - [`flatpak`]: installed Flatpak apps and the runtime count, from `flatpak list`.
 //! - [`kernel`]: running and installed kernels, scheduler, build options, boot parameters.
 //! - [`appimage`]: AppImages found in the usual folders and in `.desktop` launchers.
@@ -14,35 +14,43 @@
 //! where the match is so the panels can highlight it.
 
 pub mod appimage;
+pub mod apt;
+pub mod dnf;
 pub mod flatpak;
 pub mod kernel;
+pub mod manager;
 pub mod pacman;
+pub mod rpm;
+pub mod zypper;
+
+use manager::{Manager, Package};
 
 /// Everything the Software view shows. Each part is `None` when its tool isn't installed
-/// (no pacman on a Debian system, no flatpak), which the cards report as "not available".
+/// (no known package manager, no flatpak), which the cards report as "not available".
 #[derive(Debug, Clone, Default)]
 pub struct Software {
     /// Native packages: repo and foreign, in name order.
-    pub packages: Option<Vec<pacman::Package>>,
+    pub packages: Option<Vec<Package>>,
     /// Flatpak apps and runtimes.
     pub flatpaks: Option<flatpak::Flatpaks>,
     /// AppImages, in name order (never `None`: no AppImages is just an empty list).
     pub appimages: Vec<appimage::AppImage>,
-    /// Package installations from pacman's log, oldest first.
-    pub installs: Option<Vec<pacman::Install>>,
+    /// The package manager's log.
+    pub history: Option<manager::History>,
     /// The running and installed kernels.
     pub kernel: kernel::Kernel,
 }
 
 /// Reads everything. Run it in a background task.
 pub fn load() -> Software {
-    let packages = pacman::installed();
+    let manager = Manager::current();
+    let packages = manager.and_then(Manager::installed);
     Software {
         kernel: kernel::load(packages.as_deref()),
         packages,
         flatpaks: flatpak::installed(),
         appimages: appimage::find_all(),
-        installs: pacman::installs(),
+        history: manager.and_then(Manager::history),
     }
 }
 

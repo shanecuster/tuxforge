@@ -2,8 +2,7 @@
 //!
 //! **Credit:** the logo art is from fastfetch (https://github.com/fastfetch-cli/fastfetch),
 //! MIT licensed, copyright (c) 2021-2023 Linus Dierheimer and (c) 2022-2026 Carter Li.
-//! The CachyOS and Tux ("Linux") logos, each in a large and a small size, were taken from
-//! fastfetch 2.73.1. The characters are unchanged; only fastfetch's colours were swapped for
+//! The logos, each in a large and a small size, were taken from fastfetch 2.73.1. The characters are unchanged; only fastfetch's colours were swapped for
 //! theme colours.
 //! The full licence notice is in CREDITS.md.
 //!
@@ -42,6 +41,34 @@ pub const LOGOS: &[Logo] = &[
         // fastfetch draws CachyOS in two greens with dark dots; here the main body uses the
         // theme's accent, the highlights its aqua-ish sixth accent, and the dots muted text.
         colors: |t| [t.accents[5], t.accent, t.muted],
+    },
+    Logo {
+        ids: &["debian"],
+        large: include_str!("logos/debian.txt"),
+        small: include_str!("logos/debian_small.txt"),
+        // One swirl, with a few dots picked out.
+        colors: |t| [t.accent, t.accents[5], t.muted],
+    },
+    Logo {
+        ids: &["ubuntu"],
+        large: include_str!("logos/ubuntu.txt"),
+        small: include_str!("logos/ubuntu_small.txt"),
+        // The three people and the ring they hold.
+        colors: |t| [t.accent, t.accents[5], t.muted],
+    },
+    Logo {
+        ids: &["fedora"],
+        large: include_str!("logos/fedora.txt"),
+        small: include_str!("logos/fedora_small.txt"),
+        // The badge, with a light "f" on it.
+        colors: |t| [t.accent, t.fg, t.muted],
+    },
+    Logo {
+        ids: &["opensuse", "suse"],
+        large: include_str!("logos/opensuse.txt"),
+        small: include_str!("logos/opensuse_small.txt"),
+        // The chameleon, inside a ring.
+        colors: |t| [t.accent, t.accents[5], t.muted],
     },
     Logo {
         ids: &["linux", "tux"],
@@ -167,8 +194,19 @@ mod tests {
             .flat_map(|l| [Art::parse(l.large), Art::parse(l.small)])
             .map(|a| (a.width, a.height()))
             .collect();
-        // CachyOS large and small, then Tux large and small.
-        assert_eq!(sizes, [(54, 22), (24, 11), (21, 12), (10, 7)]);
+        // Large then small: CachyOS, Debian, Ubuntu, Fedora, openSUSE and Tux.
+        assert_eq!(
+            sizes,
+            [
+                [(54, 22), (24, 11)],
+                [(27, 17), (9, 6)],
+                [(43, 20), (22, 11)],
+                [(38, 19), (16, 9)],
+                [(38, 18), (11, 7)],
+                [(21, 12), (10, 7)],
+            ]
+            .concat()
+        );
     }
 
     #[test]
@@ -192,7 +230,16 @@ mod tests {
         assert!(pick(&by_logo).ids.contains(&"cachyos"));
         let derived = OsRelease::parse("ID=mydistro\nID_LIKE=\"cachyos arch\"\n");
         assert!(pick(&derived).ids.contains(&"cachyos"));
-        let other = OsRelease::parse("ID=fedora\n");
+        // By ID, or by what a distro is based on.
+        for (text, id) in [
+            ("ID=debian\n", "debian"),
+            ("ID=ubuntu\nID_LIKE=debian\nLOGO=ubuntu-logo\n", "ubuntu"),
+            ("ID=fedora\nLOGO=fedora-logo-icon\n", "fedora"),
+            ("ID=opensuse-leap\nID_LIKE=\"suse opensuse\"\n", "opensuse"),
+        ] {
+            assert!(pick(&OsRelease::parse(text)).ids.contains(&id), "{text}");
+        }
+        let other = OsRelease::parse("ID=slackware\n");
         assert!(pick(&other).ids.contains(&"tux"));
         assert!(pick(&OsRelease::default()).ids.contains(&"tux"));
     }

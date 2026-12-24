@@ -1,8 +1,8 @@
-//! The Software view's panels: Kernel, Repo packages, AUR and foreign, Flatpaks and
+//! The Software view's panels: Kernel, Repo packages, foreign packages, Flatpaks and
 //! AppImages.
 //!
 //! They all read one [`Software`] snapshot, loaded by a single background task they share
-//! (reading ~2,000 package entries and running `pacman -Sl` and `flatpak list` takes a few
+//! (reading ~2,000 package entries and running the package manager and `flatpak list` takes a few
 //! hundred milliseconds, too long for the screen to wait). It is read when the view is
 //! first opened and again on `r`.
 //!
@@ -30,7 +30,7 @@ use crate::mounts::display_point;
 use crate::panel::{Ctx, Panel, Size, card_width};
 use crate::privacy;
 use crate::sw::kernel;
-use crate::sw::pacman::{self, Package};
+use crate::sw::manager::{self, Install, Manager, Package};
 use crate::sw::{self, Software};
 use crate::theme::{Card, Rgb, Theme, color};
 use crate::widgets::{self, Look};
@@ -48,12 +48,17 @@ pub struct Loader {
     /// every draw asks each card for it several times; sharing it is free, while copying
     /// ~2,000 packages each time would cost CPU every second for nothing.
     task: Task<Arc<Software>>,
+    /// The system's package manager.
+    manager: Option<Manager>,
 }
 
 impl Loader {
     /// A loader that hasn't read anything yet.
     pub fn new() -> Loader {
-        Loader::default()
+        Loader {
+            task: Task::new(),
+            manager: Manager::current(),
+        }
     }
 
     /// Starts a fresh read (unless one is running) and waits briefly for it. Every panel
@@ -111,7 +116,7 @@ pub struct KernelPanel {
     loader: Loader,
     /// The loaded sched_ext scheduler, if any. Live: one can start or stop at any time.
     sched_ext: Option<String>,
-    /// The running release when an upgrade has replaced it, as on the Updates view. Live.
+    /// Why a reboot is needed, if one is, as on the Updates view. Live.
     reboot: Option<String>,
 }
 
@@ -134,10 +139,10 @@ impl KernelPanel {
         };
         let k = &software.kernel;
         let mut lines = Vec::new();
-        if let Some(running) = &self.reboot {
+        if let Some(why) = &self.reboot {
             lines.push(Line::from(vec![
                 bold(theme.warn, "Reboot needed"),
-                word(theme, format!(" · an upgrade replaced {running}")),
+                word(theme, format!(" · {why}")),
             ]));
         }
         // One label with its facts wrapped after it; no facts reads "not available".
@@ -291,7 +296,7 @@ impl RepoPanel {
             if self.loader.task.running_for().is_none() {
                 lines.extend(note(
                     theme,
-                    "pacman wasn't found. apt, dnf and zypper support arrives in step 9.",
+                    "The installed packages couldn't be read.",
                     width,
                 ));
             }
@@ -313,7 +318,7 @@ impl RepoPanel {
         );
 
         // How the packages split between repos, as one bar with a legend.
-        let counts = pacman::repo_counts(packages);
+        let counts = manager::repo_counts(packages);
         lines.push(repo_bar(look, &counts, width));
         let legend = counts
             .iter()
@@ -418,6 +423,10 @@ impl Panel for RepoPanel {
         "Repo packages"
     }
 
+    fn applies(&self) -> bool {
+        self.loader.manager.is_some()
+    }
+
     fn card(&self) -> Option<Card> {
         Some(Card::Repo)
     }
@@ -438,7 +447,7 @@ impl Panel for RepoPanel {
 }
 
 // ---------------------------------------------------------------------------------------
-// AUR and foreign packages.
+// Foreign packages.
 // ---------------------------------------------------------------------------------------
 
 /// Packages in no synced repo: from the AUR, or built and installed by hand.
@@ -470,7 +479,15 @@ impl ForeignPanel {
             ],
             width,
         );
-        lines.push(muted(theme, "From the AUR or built locally"));
+        lines.extend(note(
+            theme,
+            if self.loader.manager == Some(Manager::Pacman) {
+                "From the AUR or built locally"
+            } else {
+                "From no repo: installed by hand, or its repo was removed"
+            },
+            width,
+        ));
         if foreign.is_empty() {
             lines.push(muted(theme, "None installed"));
             return lines;
@@ -488,7 +505,21 @@ impl ForeignPanel {
 
 impl Panel for ForeignPanel {
     fn title(&self) -> &str {
-        "AUR and foreign"
+        if self.loader.manager == Some(Manager::Pacman) {
+            "AUR and foreign"
+        } else {
+            "Foreign packages"
+        }
+    }
+
+    /// Every pacman system can have AUR packages. Elsewhere, only when there are some.
+    fn applies(&self) -> bool {
+        self.loader.manager == Some(Manager::Pacman)
+            || self.loader.value().is_some_and(|s| {
+                s.packages
+                    .as_ref()
+                    .is_some_and(|list| list.iter().any(|p| p.repo.is_none()))
+            })
     }
 
     fn card(&self) -> Option<Card> {
@@ -518,12 +549,17 @@ impl Panel for ForeignPanel {
 pub struct FlatpakPanel {
     /// The shared loader.
     loader: Loader,
+    /// Whether flatpak is installed.
+    present: bool,
 }
 
 impl FlatpakPanel {
     /// A Flatpak panel reading from `loader`.
     pub fn new(loader: Loader) -> FlatpakPanel {
-        FlatpakPanel { loader }
+        FlatpakPanel {
+            loader,
+            present: manager::on_path("flatpak"),
+        }
     }
 
     /// The panel's text at `width` columns.
@@ -533,7 +569,11 @@ impl FlatpakPanel {
             return waiting(theme, &self.loader);
         };
         let Some(flatpaks) = &software.flatpaks else {
-            return note(theme, "not available: flatpak isn't installed", width);
+            return note(
+                theme,
+                "not available: flatpak couldn't list its apps",
+                width,
+            );
         };
         let size: u64 = flatpaks.apps.iter().map(|a| a.size).sum();
         let user = flatpaks
@@ -582,6 +622,10 @@ impl Panel for FlatpakPanel {
         "Flatpaks"
     }
 
+    fn applies(&self) -> bool {
+        self.present
+    }
+
     fn card(&self) -> Option<Card> {
         Some(Card::Flatpak)
     }
@@ -593,6 +637,7 @@ impl Panel for FlatpakPanel {
 
     fn refresh(&mut self) {
         self.loader.refresh();
+        self.present = manager::on_path("flatpak");
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
@@ -777,6 +822,10 @@ impl Panel for LargestPanel {
         "Largest packages"
     }
 
+    fn applies(&self) -> bool {
+        self.loader.manager.is_some()
+    }
+
     fn card(&self) -> Option<Card> {
         Some(Card::Largest)
     }
@@ -833,9 +882,11 @@ impl InstallsPanel {
         let Some(software) = software.as_ref() else {
             return waiting(theme, &self.loader);
         };
-        let Some(installs) = software.installs.as_ref().filter(|l| !l.is_empty()) else {
-            return vec![muted(theme, "not available: no pacman log")];
+        let history = software.history.as_ref();
+        let Some(history) = history.filter(|h| !h.installs.is_empty()) else {
+            return vec![muted(theme, "not available: no installs on record")];
         };
+        let installs = &history.installs;
         let height = usize::from(height);
 
         // Installs per month, from the log's first month (or 24 months back) to now.
@@ -854,7 +905,13 @@ impl InstallsPanel {
         }
         let this_month = counts.last().copied().unwrap_or(0);
         let (fy, fm) = (first.div_euclid(12), first.rem_euclid(12) as u32 + 1);
-        let since = format!("installs since {} {fy}", month_name(fm));
+        // Without a log, all that's known is when each package last changed.
+        let what = if history.mixed {
+            "packages last changed since"
+        } else {
+            "installs since"
+        };
+        let since = format!("{what} {} {fy}", month_name(fm));
         let mut lines = summary(
             theme,
             &[
@@ -901,7 +958,14 @@ impl InstallsPanel {
 
         if !list.is_empty() {
             lines.push(Line::default());
-            lines.push(muted(theme, "Recently installed"));
+            lines.push(muted(
+                theme,
+                if history.mixed {
+                    "Recently installed or upgraded"
+                } else {
+                    "Recently installed"
+                },
+            ));
             lines.extend(list);
         }
         lines
@@ -961,7 +1025,7 @@ pub(crate) fn month_name(month: u32) -> &'static str {
 fn recent(
     look: Look,
     software: &Software,
-    installs: &[pacman::Install],
+    installs: &[Install],
     search: &str,
     today: (i32, u32, u32),
     rows: usize,
@@ -1019,6 +1083,10 @@ pub(crate) fn today() -> (i32, u32, u32) {
 impl Panel for InstallsPanel {
     fn title(&self) -> &str {
         "Install history"
+    }
+
+    fn applies(&self) -> bool {
+        self.loader.manager.is_some()
     }
 
     fn card(&self) -> Option<Card> {
@@ -1093,12 +1161,15 @@ mod tests {
                 path: "/opt/Sengi-1.8.0.AppImage".into(),
                 size: 10,
             }],
-            installs: Some(vec![
-                install((2026, 10, 3), "glibc"),
-                install((2026, 12, 1), "vim"),
-                install((2026, 12, 20), "firefox"),
-                install((2026, 12, 21), "removed-since"),
-            ]),
+            history: Some(manager::History {
+                installs: vec![
+                    install((2026, 10, 3), "glibc"),
+                    install((2026, 12, 1), "vim"),
+                    install((2026, 12, 20), "firefox"),
+                    install((2026, 12, 21), "removed-since"),
+                ],
+                ..manager::History::default()
+            }),
             kernel: kernel::Kernel {
                 running: Some("7.4.0-2-x".into()),
                 built: chrono::NaiveDate::from_ymd_opt(2026, 12, 23),
@@ -1130,8 +1201,8 @@ mod tests {
     }
 
     /// A log entry for tests.
-    fn install(date: (i32, u32, u32), name: &str) -> pacman::Install {
-        pacman::Install {
+    fn install(date: (i32, u32, u32), name: &str) -> Install {
+        Install {
             date,
             name: name.into(),
         }
@@ -1258,6 +1329,37 @@ mod tests {
     }
 
     #[test]
+    fn foreign_packages_show_off_pacman_only_when_there_are_some() {
+        let on = |manager, packages: Vec<Package>| {
+            let mut loader = loaded(Software {
+                packages: Some(packages),
+                ..Software::default()
+            });
+            loader.manager = manager;
+            ForeignPanel::new(loader)
+        };
+        let repo = || vec![pkg("bash", Some("stable"), true)];
+        let mixed = || vec![pkg("bash", Some("stable"), true), pkg("mine", None, true)];
+        assert!(on(Some(Manager::Pacman), repo()).applies());
+        assert!(!on(Some(Manager::Apt), repo()).applies());
+        let panel = on(Some(Manager::Apt), mixed());
+        assert!(panel.applies());
+        assert_eq!(panel.title(), "Foreign packages");
+        let t = text(&panel.lines(Look::for_measuring(), "", 80));
+        assert!(t.contains("From no repo") && !t.contains("AUR"), "{t}");
+    }
+
+    #[test]
+    fn a_mixed_history_says_so() {
+        let mut software = sample();
+        software.history.as_mut().unwrap().mixed = true;
+        let panel = InstallsPanel::new(loaded(software));
+        let t = text(&panel.lines(Look::for_measuring(), "", 60, 16, (2026, 12, 23)));
+        assert!(t.starts_with("4 packages last changed since"), "{t}");
+        assert!(t.contains("Recently installed or upgraded"), "{t}");
+    }
+
+    #[test]
     fn repo_card_counts_and_lists_explicit_packages() {
         let panel = RepoPanel::new(loaded(sample()));
         let t = text(&panel.lines(Look::for_measuring(), "", 100));
@@ -1340,6 +1442,6 @@ mod tests {
         assert!(t.contains("not available"), "{t}");
         let t =
             text(&RepoPanel::new(loaded(Software::default())).lines(Look::for_measuring(), "", 80));
-        assert!(t.contains("pacman wasn't found"), "{t}");
+        assert!(t.contains("couldn't be read"), "{t}");
     }
 }

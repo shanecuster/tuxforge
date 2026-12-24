@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 
 use chrono::{DateTime, NaiveDate};
 
-use super::pacman::Package;
+use super::manager::Package;
 
 /// Where kernels keep their modules, one folder per installed kernel.
 const MODULES: &str = "/usr/lib/modules";

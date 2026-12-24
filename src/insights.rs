@@ -1,5 +1,5 @@
 //! Readers for the Insights view: failed services, orphan packages, the last restic
-//! backups, boot time and `.pacnew` / `.pacsave` files.
+//! backups, boot time and leftover config files (`.pacnew` and the like).
 //!
 //! (Command history moved to [`crate::commands`] with the Commands view.)
 
@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
+
+use crate::sw::manager::Leftovers;
 
 // ---------------------------------------------------------------------------------------
 // Failed services.
@@ -98,43 +100,6 @@ pub struct Orphan {
     pub name: String,
     /// Installed size in bytes (0 if unknown).
     pub size: u64,
-}
-
-/// `pacman -Qdtq` (exit 1 means none), with sizes from the local database. `None` when
-/// pacman isn't there or fails.
-pub fn orphans() -> Option<Vec<Orphan>> {
-    let out = Command::new("pacman")
-        .args(["-Qdtq"])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    match out.status.code() {
-        Some(0) | Some(1) => {}
-        _ => return None,
-    }
-    let names: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if names.is_empty() {
-        return Some(Vec::new());
-    }
-    let sizes: HashMap<String, u64> = crate::sw::pacman::installed()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| (p.name, p.size))
-        .collect();
-    Some(
-        names
-            .into_iter()
-            .map(|name| Orphan {
-                size: sizes.get(&name).copied().unwrap_or(0),
-                name,
-            })
-            .collect(),
-    )
 }
 
 // ---------------------------------------------------------------------------------------
@@ -404,23 +369,25 @@ fn seconds(text: &str) -> Option<f64> {
 }
 
 // ---------------------------------------------------------------------------------------
-// .pacnew and .pacsave files.
+// Leftover config files (.pacnew and the like).
 // ---------------------------------------------------------------------------------------
 
-/// A config file pacman left beside the one in use.
+/// A config file the package manager left beside the one in use.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Pacnew {
+pub struct Leftover {
     /// The file, e.g. "/etc/pacman.conf.pacnew".
     pub path: String,
     /// When it was written (seconds since 1970).
     pub modified: i64,
+    /// A new default version, rather than your old one.
+    pub new: bool,
 }
 
-/// Finds `.pacnew` and `.pacsave` files under `/etc`, newest first. Folders that can't be
-/// read are skipped; links aren't followed.
-pub fn pacnew() -> Vec<Pacnew> {
+/// Finds the files `kinds` describes under `/etc`, newest first. Folders that can't be read
+/// are skipped; links aren't followed.
+pub fn leftovers(kinds: &Leftovers) -> Vec<Leftover> {
     let mut found = Vec::new();
-    walk(Path::new("/etc"), 0, &mut found);
+    walk(Path::new("/etc"), 0, kinds, &mut found);
     found.sort_by(|a, b| {
         b.modified
             .cmp(&a.modified)
@@ -429,8 +396,8 @@ pub fn pacnew() -> Vec<Pacnew> {
     found
 }
 
-/// Adds the `.pacnew`/`.pacsave` files in `dir` (and below, up to 8 levels) to `out`.
-fn walk(dir: &Path, depth: u32, out: &mut Vec<Pacnew>) {
+/// Adds the leftover files in `dir` (and below, up to 8 levels) to `out`.
+fn walk(dir: &Path, depth: u32, kinds: &Leftovers, out: &mut Vec<Leftover>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -440,8 +407,10 @@ fn walk(dir: &Path, depth: u32, out: &mut Vec<Pacnew>) {
         };
         let path: PathBuf = entry.path();
         if kind.is_dir() && depth < 8 {
-            walk(&path, depth + 1, out);
-        } else if kind.is_file() && is_pacnew(&path) {
+            walk(&path, depth + 1, kinds, out);
+        } else if kind.is_file()
+            && let Some(new) = is_leftover(&path, kinds)
+        {
             let modified = entry
                 .metadata()
                 .ok()
@@ -449,21 +418,33 @@ fn walk(dir: &Path, depth: u32, out: &mut Vec<Pacnew>) {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            out.push(Pacnew {
+            out.push(Leftover {
                 path: path.to_string_lossy().into_owned(),
                 modified,
+                new,
             });
         }
     }
 }
 
-/// Whether `path` ends in `.pacnew` or `.pacsave` (pacsave may carry a number: `.pacsave.1`).
-fn is_pacnew(path: &Path) -> bool {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy())
-        .unwrap_or_default();
-    name.ends_with(".pacnew") || name.ends_with(".pacsave") || name.contains(".pacsave.")
+/// Whether `path` is a leftover: `Some(true)` for a new default version, `Some(false)` for
+/// an old one of yours (which may carry a number: `.pacsave.1`), `None` for any other file.
+fn is_leftover(path: &Path, kinds: &Leftovers) -> Option<bool> {
+    let name = path.file_name()?.to_string_lossy();
+    if kinds.new.iter().any(|end| name.ends_with(end)) {
+        return Some(true);
+    }
+    kinds
+        .old
+        .iter()
+        .any(|end| name.ends_with(end) || name.contains(&format!("{end}.")))
+        .then_some(false)
+}
+
+/// Whether systemd is running this system. Without it (another init, or a container) there
+/// are no units, timers or boot timings to show.
+pub fn systemd() -> bool {
+    Path::new("/run/systemd/system").is_dir()
 }
 
 #[cfg(test)]
@@ -500,10 +481,21 @@ mod tests {
     }
 
     #[test]
-    fn pacnew_names() {
-        assert!(is_pacnew(Path::new("/etc/pacman.conf.pacnew")));
-        assert!(is_pacnew(Path::new("/etc/x.pacsave.1")));
-        assert!(!is_pacnew(Path::new("/etc/pacman.conf")));
+    fn leftover_names() {
+        use crate::sw::manager::Manager;
+        for (manager, name, expected) in [
+            (Manager::Pacman, "/etc/pacman.conf.pacnew", Some(true)),
+            (Manager::Pacman, "/etc/x.pacsave.1", Some(false)),
+            (Manager::Pacman, "/etc/pacman.conf", None),
+            (Manager::Apt, "/etc/x.dpkg-dist", Some(true)),
+            (Manager::Apt, "/etc/x.ucf-old", Some(false)),
+            (Manager::Apt, "/etc/x.pacnew", None),
+            (Manager::Dnf, "/etc/x.rpmnew", Some(true)),
+            (Manager::Zypper, "/etc/x.rpmsave", Some(false)),
+        ] {
+            let kinds = manager.leftovers();
+            assert_eq!(is_leftover(Path::new(name), &kinds), expected, "{name}");
+        }
     }
 
     #[test]

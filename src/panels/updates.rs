@@ -8,7 +8,7 @@
 //! task and the screen never waits for one. On the first visit, only sources whose last
 //! answer (kept in `~/.cache/tuxforge`) is over an hour old are checked; `r` checks them
 //! all now. While the view is open, checks repeat hourly, and the repo and AUR checks also
-//! re-run as soon as pacman's log changes (you upgraded, so the list is out of date).
+//! re-run as soon as packages change (you upgraded, so the list is out of date).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -23,7 +23,10 @@ use ratatui::widgets::Paragraph;
 
 use crate::background::Task;
 use crate::panel::{Ctx, Panel, Size, card_width};
-use crate::sw::{self, pacman};
+use crate::sw::{
+    self,
+    manager::{Day, History, Manager, Upgrade},
+};
 use crate::theme::{Card, Rgb, Theme, color};
 use crate::updates::{self, Check, Outcome, Source, Update};
 use crate::widgets::{Look, flow};
@@ -56,14 +59,17 @@ struct LogInfo {
     /// Upgrades per day: (days since 1970, count), oldest first.
     per_day: Vec<(i64, usize)>,
     /// The latest upgrade of each recently upgraded package, newest first.
-    recent: Vec<pacman::Upgrade>,
+    recent: Vec<Upgrade>,
     /// When the last full system upgrade started: date and "HH:MM".
-    last_full: Option<((i32, u32, u32), String)>,
+    last_full: Option<(Day, String)>,
+    /// Whether upgrades are on record at all ([`History::mixed`] is false).
+    upgrades: bool,
 }
 
 impl LogInfo {
-    /// Boils `upgrades` (oldest first) down to daily counts and the recent list.
-    fn new(upgrades: &[pacman::Upgrade], last_full: Option<((i32, u32, u32), String)>) -> LogInfo {
+    /// Boils a log down to daily counts and the recent list.
+    fn new(history: History) -> LogInfo {
+        let upgrades = &history.upgrades;
         let mut per_day: Vec<(i64, usize)> = Vec::new();
         for day in upgrades.iter().filter_map(|u| day_number(u.date)) {
             match per_day.last_mut() {
@@ -82,7 +88,8 @@ impl LogInfo {
         LogInfo {
             per_day,
             recent,
-            last_full,
+            last_full: history.last_full,
+            upgrades: !history.mixed,
         }
     }
 }
@@ -98,11 +105,15 @@ pub struct Checker {
     visited: Rc<Cell<bool>>,
     /// Tests set this so nothing runs a real check.
     offline: bool,
-    /// pacman's log, read in the background.
+    /// The system's package manager.
+    manager: Option<Manager>,
+    /// Which sources apply to this system, in [`Source::ALL`] order.
+    applies: Rc<Cell<[bool; 4]>>,
+    /// The package manager's log, read in the background.
     log: Task<Arc<LogInfo>>,
-    /// pacman.log's modification time when last read, to notice new upgrades.
+    /// When packages had last changed at the last read, to notice new upgrades.
     log_mtime: Rc<Cell<Option<SystemTime>>>,
-    /// The running kernel, when an upgrade has replaced it on disk.
+    /// Why a reboot is needed, if one is.
     reboot: Rc<RefCell<Option<String>>>,
 }
 
@@ -120,6 +131,16 @@ impl Checker {
             cached: Rc::new(cached),
             visited: Rc::new(Cell::new(false)),
             offline,
+            manager: if offline {
+                Some(Manager::Pacman)
+            } else {
+                Manager::current()
+            },
+            applies: Rc::new(Cell::new(if offline {
+                [true; 4]
+            } else {
+                Source::ALL.map(Source::applies)
+            })),
             log: Task::new(),
             log_mtime: Rc::new(Cell::new(None)),
             reboot: Rc::new(RefCell::new(None)),
@@ -133,14 +154,24 @@ impl Checker {
             .or_else(|| self.cached[source.index()].clone())
     }
 
+    /// Whether `source` applies to this system.
+    fn applies(&self, source: Source) -> bool {
+        self.applies.get()[source.index()]
+    }
+
+    /// The sources that apply, in display order.
+    fn sources(&self) -> impl Iterator<Item = Source> {
+        Source::ALL.into_iter().filter(|&s| self.applies(s))
+    }
+
     /// Whether `source` is being checked right now.
     fn running(&self, source: Source) -> bool {
         self.tasks[source.index()].running_for().is_some()
     }
 
-    /// Starts a check of `source` (nothing happens if one is running).
+    /// Starts a check of `source` (nothing happens if one is running, or it doesn't apply).
     fn start(&self, source: Source) {
-        if !self.offline {
+        if !self.offline && self.applies(source) {
             self.tasks[source.index()].start(move || updates::check(source));
         }
     }
@@ -167,6 +198,10 @@ impl Checker {
 
     /// The view was opened (first time: stale checks only) or `r` was pressed (all).
     fn refresh(&self) {
+        if !self.offline {
+            // Flatpak may have been installed since.
+            self.applies.set(Source::ALL.map(Source::applies));
+        }
         if self.visited.replace(true) {
             for source in Source::ALL {
                 self.start(source);
@@ -178,29 +213,29 @@ impl Checker {
         *self.reboot.borrow_mut() = updates::reboot_needed();
     }
 
-    /// Re-reads pacman's log in the background, noting its modification time.
+    /// Re-reads the package manager's log in the background, noting when it changed.
     fn read_log(&self) {
         if self.offline {
             return;
         }
-        self.log_mtime.set(log_mtime());
-        self.log.start(|| {
-            let text = pacman::read_log().unwrap_or_default();
-            Arc::new(LogInfo::new(
-                &pacman::upgrades(&text),
-                pacman::last_full_upgrade(&text),
-            ))
+        let manager = self.manager;
+        self.log_mtime.set(manager.and_then(Manager::changed));
+        self.log.start(move || {
+            let history = manager.and_then(Manager::history);
+            Arc::new(LogInfo::new(history.unwrap_or_default()))
         });
     }
 
     /// Called each tick while the view is open: hourly re-checks, and a fresh look after
-    /// pacman's log changes (one `stat` call every [`LOG_EVERY`]).
+    /// packages change (a `stat` call or two every [`LOG_EVERY`]).
     fn tick(&self) {
         if self.offline {
             return;
         }
         self.start_stale(false);
-        if self.log.age().is_some_and(|a| a >= LOG_EVERY) && log_mtime() != self.log_mtime.get() {
+        if self.log.age().is_some_and(|a| a >= LOG_EVERY)
+            && self.manager.and_then(Manager::changed) != self.log_mtime.get()
+        {
             // Something was installed or upgraded: the package lists are out of date.
             self.read_log();
             self.start(Source::Repo);
@@ -219,13 +254,6 @@ impl Default for Checker {
     fn default() -> Self {
         Checker::new()
     }
-}
-
-/// pacman.log's modification time.
-fn log_mtime() -> Option<SystemTime> {
-    std::fs::metadata("/var/log/pacman.log")
-        .and_then(|m| m.modified())
-        .ok()
 }
 
 /// "just now", "4 min ago", "2 h ago", "3 days ago" for a time `secs` since 1970.
@@ -304,7 +332,11 @@ impl StatusPanel {
     /// The panel's text at `width` columns.
     fn lines(&self, look: Look, width: u16) -> Vec<Line<'static>> {
         let theme = look.theme;
-        let checks = Source::ALL.map(|s| self.checker.current(s));
+        // Sources that don't apply have no answer and aren't mentioned.
+        let checks = Source::ALL.map(|s| {
+            let check = self.checker.current(s);
+            check.filter(|_| self.checker.applies(s))
+        });
         let any_running = Source::ALL.iter().any(|&s| self.checker.running(s));
 
         // Line 1: the total, then each source's count in its card's colour.
@@ -334,6 +366,9 @@ impl StatusPanel {
         } else if total == 0 && !failed.is_empty() {
             // A failed check could be hiding updates, so say which one.
             first.push(bold(theme.warn, cannot_confirm(&failed)));
+        } else if counts.iter().all(Option::is_none) {
+            // Nothing failed, but nothing answered either: every tool is missing.
+            first.push(word(theme, "Nothing to check updates with"));
         } else if total == 0 {
             // Up to date is good health, so it's in the status green.
             first.push(bold(theme.ok, "Up to date"));
@@ -349,7 +384,8 @@ impl StatusPanel {
             ));
         }
         let mut groups = vec![first];
-        for (i, &source) in Source::ALL.iter().enumerate() {
+        for source in self.checker.sources() {
+            let i = source.index();
             let rgb = theme.card(source_card(source));
             let label = source_label(source);
             match counts[i] {
@@ -395,8 +431,10 @@ impl StatusPanel {
         when.push(word(theme, " · rechecks hourly, r checks now"));
         lines.push(Line::from(when));
 
-        // Line 3: the last full system upgrade, from pacman's log.
+        // Line 3: the last full system upgrade, where that's on record.
         let log = self.checker.log();
+        let manager = self.checker.manager.filter(|m| m.logs_upgrades());
+        let recorded = log.as_ref().is_none_or(|l| l.upgrades);
         let mut upgrade = vec![word(theme, "Last full upgrade ")];
         match log.as_ref().and_then(|l| l.last_full.clone()) {
             Some((date, time)) => {
@@ -404,15 +442,20 @@ impl StatusPanel {
                 upgrade.push(word(theme, format!(" at {time}")));
             }
             None if log.is_none() => upgrade.push(word(theme, "…")),
-            None => upgrade.push(word(theme, "not in pacman's log")),
+            None => {
+                let log = manager.map_or("the log", Manager::log_name);
+                upgrade.push(word(theme, format!("not in {log}")));
+            }
         }
-        lines.push(Line::from(upgrade));
+        if manager.is_some() && recorded {
+            lines.push(Line::from(upgrade));
+        }
 
         // Line 4: a reboot is health, so it's in the warning colour.
-        if let Some(kernel) = self.checker.reboot.borrow().as_ref() {
+        if let Some(why) = self.checker.reboot.borrow().as_ref() {
             lines.push(Line::from(vec![
                 bold(theme.warn, "Reboot needed"),
-                word(theme, format!(": the running kernel {kernel} was upgraded")),
+                word(theme, format!(": {why}")),
             ]));
         }
         lines.push(word_line(
@@ -504,7 +547,18 @@ impl SourcePanel {
                 ),
             ],
             Outcome::Unavailable(why) => {
-                return note(theme, &format!("not available: {why}"), width);
+                let mut lines = note(theme, &format!("not available: {why}"), width);
+                // Where installing one package is all it takes, say how.
+                if let Some(manager) = self.checker.manager
+                    && let Some(package) = self.source.provider(manager)
+                {
+                    lines.push(muted(theme, "To install it, run:"));
+                    lines.push(Line::styled(
+                        format!("  {}", manager.install_command(package)),
+                        Style::new().fg(color(theme.fg)),
+                    ));
+                }
+                return lines;
             }
             Outcome::Failed(_) => vec![bold(theme.danger, "Check failed")],
         }];
@@ -562,6 +616,10 @@ impl Panel for SourcePanel {
         }
     }
 
+    fn applies(&self) -> bool {
+        self.checker.applies(self.source)
+    }
+
     fn card(&self) -> Option<Card> {
         Some(source_card(self.source))
     }
@@ -607,10 +665,11 @@ impl HistoryPanel {
     ) -> Vec<Line<'static>> {
         let theme = look.theme;
         let Some(log) = self.checker.log() else {
-            return vec![muted(theme, "Reading pacman's log…")];
+            return vec![muted(theme, "Reading the upgrade history…")];
         };
         if log.per_day.is_empty() {
-            return vec![muted(theme, "No upgrades in pacman's log")];
+            let log = self.checker.manager.map_or("the log", Manager::log_name);
+            return vec![muted(theme, format!("No upgrades in {log}"))];
         }
         let height = usize::from(height);
         let Some(now) = day_number(today) else {
@@ -687,7 +746,7 @@ fn day_number((y, m, d): (i32, u32, u32)) -> Option<i64> {
 /// The latest upgrades (`recent`, newest first, each package once): "name new · when".
 fn recent(
     look: Look,
-    recent: &[pacman::Upgrade],
+    recent: &[Upgrade],
     search: &str,
     today: (i32, u32, u32),
     rows: usize,
@@ -716,6 +775,12 @@ fn recent(
 impl Panel for HistoryPanel {
     fn title(&self) -> &str {
         "Upgrade history"
+    }
+
+    /// Where upgrades are on record.
+    fn applies(&self) -> bool {
+        self.checker.manager.is_some_and(Manager::logs_upgrades)
+            && self.checker.log().is_none_or(|log| log.upgrades)
     }
 
     fn card(&self) -> Option<Card> {
@@ -829,6 +894,45 @@ mod tests {
         );
     }
 
+    /// `checker()` on a system with `manager`, where only `sources` apply.
+    fn checker_on(manager: Manager, sources: &[Source]) -> Checker {
+        let c = Checker {
+            manager: Some(manager),
+            ..checker()
+        };
+        c.applies.set(Source::ALL.map(|s| sources.contains(&s)));
+        c
+    }
+
+    #[test]
+    fn sources_that_dont_apply_are_hidden_everywhere() {
+        let c = checker_on(Manager::Apt, &[Source::Repo, Source::Firmware]);
+        let shown = |s| SourcePanel::new(s, c.clone()).applies();
+        assert_eq!(Source::ALL.map(shown), [true, false, false, true]);
+        // Not on the Status line either: Flatpak's old failure no longer matters.
+        let t = text(&StatusPanel::new(c.clone()).lines(Look::for_measuring(), 120));
+        assert!(
+            t.starts_with("2 updates pending · 2 repo · firmware n/a\n"),
+            "{t}"
+        );
+        // Without fwupd the Firmware card stays, and says how to install it.
+        let t = text(&SourcePanel::new(Source::Firmware, c).lines(Look::for_measuring(), "", 60));
+        assert!(t.contains("sudo apt install fwupd"), "{t}");
+        // With nothing able to answer, it doesn't claim to be up to date.
+        let c = checker_on(Manager::Apt, &[Source::Firmware]);
+        let t = text(&StatusPanel::new(c).lines(Look::for_measuring(), 120));
+        assert!(t.starts_with("Nothing to check updates with"), "{t}");
+    }
+
+    #[test]
+    fn upgrade_history_hides_where_upgrades_arent_on_record() {
+        let c = checker_on(Manager::Zypper, &[Source::Repo]);
+        assert!(!HistoryPanel::new(c.clone()).applies());
+        let t = text(&StatusPanel::new(c).lines(Look::for_measuring(), 120));
+        assert!(!t.contains("Last full upgrade"), "{t}");
+        assert!(HistoryPanel::new(checker_on(Manager::Apt, &[])).applies());
+    }
+
     #[test]
     fn source_cards_show_updates_states_and_search() {
         let look = Look::for_measuring();
@@ -850,7 +954,9 @@ mod tests {
         );
         let firmware = text(&SourcePanel::new(Source::Firmware, c).lines(look, "", 60));
         assert!(
-            firmware.contains("not available: fwupd isn't installed"),
+            firmware.contains(
+                "not available: fwupd isn't installed\nTo install it, run:\n  sudo pacman -S fwupd"
+            ),
             "{firmware}"
         );
     }
@@ -893,23 +999,24 @@ mod tests {
     fn upgrade_history_counts_weeks() {
         let c = checker();
         c.log.start(|| {
-            Arc::new(LogInfo::new(
-                &[
-                    pacman::Upgrade {
+            Arc::new(LogInfo::new(History {
+                upgrades: vec![
+                    Upgrade {
                         date: (2026, 12, 1),
                         name: "old".into(),
                         old: "1".into(),
                         new: "2".into(),
                     },
-                    pacman::Upgrade {
+                    Upgrade {
                         date: (2026, 12, 22),
                         name: "vim".into(),
                         old: "1".into(),
                         new: "2".into(),
                     },
                 ],
-                Some(((2026, 12, 22), "09:00".into())),
-            ))
+                last_full: Some(((2026, 12, 22), "09:00".into())),
+                ..History::default()
+            }))
         });
         c.log.wait_briefly(Duration::from_secs(2));
         let panel = HistoryPanel::new(c);

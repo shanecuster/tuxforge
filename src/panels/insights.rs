@@ -21,10 +21,13 @@ use ratatui::widgets::Paragraph;
 use crate::background::Task;
 use crate::config::Config;
 use crate::facts::format_bytes;
-use crate::insights::{self, Backup, Boot, Orphan, Pacnew, Services};
+use crate::insights::{self, Backup, Boot, Leftover, Orphan, Services};
 use crate::panel::{Ctx, Panel, Size, card_height, card_width};
 use crate::snapshots::{self, Saved, Snapshot, Snapshots};
-use crate::sw;
+use crate::sw::{
+    self,
+    manager::{Leftovers, Manager},
+};
 use crate::theme::{Card, Rgb, color};
 use crate::widgets::{self, Look};
 
@@ -40,12 +43,12 @@ const FAST_EVERY: Duration = Duration::from_secs(60);
 /// Orphans, boot time, .pacnew files and snapshots: the slow part.
 #[derive(Debug, Default)]
 struct Slow {
-    /// Orphan packages; `None` without pacman.
+    /// Orphan packages; `None` when the package manager couldn't say.
     orphans: Option<Vec<Orphan>>,
     /// The last boot's timing; `None` without systemd-analyze.
     boot: Option<Boot>,
-    /// `.pacnew` and `.pacsave` files under /etc, newest first.
-    pacnew: Vec<Pacnew>,
+    /// Leftover config files under /etc, newest first.
+    leftovers: Vec<Leftover>,
     /// The saved snapshot list, or what pacman's log knows.
     snapshots: Snapshots,
 }
@@ -68,6 +71,10 @@ pub struct Loader {
     fast: Task<Arc<Fast>>,
     /// The restic units to look up (`restic_units` in tuxforge.conf).
     units: Arc<Vec<String>>,
+    /// The system's package manager.
+    manager: Option<Manager>,
+    /// Whether systemd runs this system.
+    systemd: bool,
 }
 
 impl Loader {
@@ -77,6 +84,8 @@ impl Loader {
             slow: Task::new(),
             fast: Task::new(),
             units: Arc::new(config.restic_units.clone()),
+            manager: Manager::current(),
+            systemd: insights::systemd(),
         }
     }
 
@@ -90,11 +99,14 @@ impl Loader {
 
     /// Starts the slow read (nothing happens if one is running).
     fn start_slow(&self) {
-        self.slow.start(|| {
+        let manager = self.manager;
+        self.slow.start(move || {
             Arc::new(Slow {
-                orphans: insights::orphans(),
+                orphans: manager.and_then(Manager::orphans),
                 boot: insights::boot(),
-                pacnew: insights::pacnew(),
+                leftovers: manager
+                    .map(|m| insights::leftovers(&m.leftovers()))
+                    .unwrap_or_default(),
                 snapshots: snapshots::load(),
             })
         });
@@ -231,6 +243,10 @@ impl Panel for BackupsPanel {
         "Backups"
     }
 
+    fn applies(&self) -> bool {
+        self.loader.systemd
+    }
+
     fn card(&self) -> Option<Card> {
         Some(Card::Backups)
     }
@@ -353,6 +369,10 @@ impl Panel for FailedPanel {
         "Failed services"
     }
 
+    fn applies(&self) -> bool {
+        self.loader.systemd
+    }
+
     fn card(&self) -> Option<Card> {
         Some(Card::FailedUnits)
     }
@@ -372,7 +392,7 @@ impl Panel for FailedPanel {
 // Orphans.
 // ---------------------------------------------------------------------------------------
 
-/// Packages installed as dependencies that nothing needs any more (`pacman -Qdt`).
+/// Packages installed as dependencies that nothing needs any more.
 pub struct OrphansPanel {
     /// The shared loader.
     loader: Loader,
@@ -391,7 +411,11 @@ impl OrphansPanel {
             return reading(theme);
         };
         let Some(orphans) = slow.orphans.as_ref() else {
-            return note(theme, "not available: pacman not found", width);
+            return note(
+                theme,
+                "not available: the package manager couldn't say",
+                width,
+            );
         };
         if orphans.is_empty() {
             return vec![
@@ -431,6 +455,10 @@ impl Panel for OrphansPanel {
         "Orphans"
     }
 
+    fn applies(&self) -> bool {
+        self.loader.manager.is_some()
+    }
+
     fn card(&self) -> Option<Card> {
         Some(Card::Orphans)
     }
@@ -462,12 +490,17 @@ const DESCRIPTION_LINES: usize = 4;
 pub struct SnapshotsPanel {
     /// The shared loader.
     loader: Loader,
+    /// Whether snapper was set up when the panel was made, so the card is there at once.
+    set_up: bool,
 }
 
 impl SnapshotsPanel {
     /// A snapshots panel over `loader`.
     pub fn new(loader: Loader) -> SnapshotsPanel {
-        SnapshotsPanel { loader }
+        SnapshotsPanel {
+            loader,
+            set_up: snapshots::set_up(),
+        }
     }
 
     /// The panel's text at `width` columns, as of `now` (seconds since 1970).
@@ -519,7 +552,9 @@ impl SnapshotsPanel {
                 lines.extend(note("snapshots.txt isn't a snapper list", theme.warn));
             }
             if s.logged.is_empty() {
-                lines.push(muted(theme, "None in pacman.log"));
+                if s.has_log {
+                    lines.push(muted(theme, "None in pacman.log"));
+                }
             } else {
                 lines.extend(note("From pacman.log: these may no longer exist", theme.fg));
                 lines.extend(snapshot_rows(look, &s.logged, search, width));
@@ -644,6 +679,16 @@ fn snapshot_rows(look: Look, list: &[Snapshot], search: &str, width: u16) -> Vec
 impl Panel for SnapshotsPanel {
     fn title(&self) -> &str {
         "Snapshots"
+    }
+
+    /// Once snapper is set up, or pacman's log shows it was.
+    fn applies(&self) -> bool {
+        self.set_up
+            || self
+                .loader
+                .slow
+                .value()
+                .is_some_and(|slow| slow.snapshots.configured || !slow.snapshots.logged.is_empty())
     }
 
     fn card(&self) -> Option<Card> {
@@ -803,6 +848,10 @@ impl Panel for BootPanel {
         "Boot time"
     }
 
+    fn applies(&self) -> bool {
+        self.loader.systemd
+    }
+
     fn card(&self) -> Option<Card> {
         Some(Card::Boot)
     }
@@ -824,40 +873,44 @@ impl Panel for BootPanel {
 }
 
 // ---------------------------------------------------------------------------------------
-// .pacnew files (fill card).
+// Leftover config files, .pacnew and the like (fill card).
 // ---------------------------------------------------------------------------------------
 
-/// `.pacnew` and `.pacsave` files waiting to be merged, newest first. A fill card.
-pub struct PacnewPanel {
+/// Config files the package manager left waiting to be merged, newest first. A fill card.
+pub struct LeftoversPanel {
     /// The shared loader.
     loader: Loader,
 }
 
-impl PacnewPanel {
-    /// A .pacnew panel over `loader`.
-    pub fn new(loader: Loader) -> PacnewPanel {
-        PacnewPanel { loader }
+impl LeftoversPanel {
+    /// A leftovers panel over `loader`.
+    pub fn new(loader: Loader) -> LeftoversPanel {
+        LeftoversPanel { loader }
+    }
+
+    /// The files this system's package manager leaves.
+    fn kinds(&self) -> Option<Leftovers> {
+        self.loader.manager.map(Manager::leftovers)
     }
 
     /// The panel's text in `width` × `height`, with `search` filtering by path.
     fn lines(&self, look: Look, search: &str, width: u16, height: u16) -> Vec<Line<'static>> {
         let theme = look.theme;
-        let Some(slow) = self.loader.slow.value() else {
+        let (Some(slow), Some(kinds)) = (self.loader.slow.value(), self.kinds()) else {
             return reading(theme);
         };
-        let files = &slow.pacnew;
+        let files = &slow.leftovers;
+        // The usual names of each kind, for the wording.
+        let (new, old) = (kinds.new[0], kinds.old[0]);
         if files.is_empty() {
             return vec![
-                Line::from(bold(theme.ok, "No .pacnew or .pacsave files")),
+                Line::from(bold(theme.ok, format!("No {new} or {old} files"))),
                 muted(theme, "Every config in /etc is merged"),
             ];
         }
-        let pacsave = files
-            .iter()
-            .filter(|f| !f.path.ends_with(".pacnew"))
-            .count();
+        let kept = files.iter().filter(|f| !f.new).count();
         // Unmerged config is a maintenance warning, so the count is in the warning colour.
-        // No .pacsave files is nothing to warn about, so a zero stays plain.
+        // None of a kind is nothing to warn about, so a zero stays plain.
         let count = |n: usize| {
             if n > 0 {
                 bold(theme.warn, n.to_string())
@@ -868,15 +921,15 @@ impl PacnewPanel {
         let mut lines = widgets::flow(
             Vec::new(),
             vec![
-                vec![count(files.len() - pacsave), word(theme, " .pacnew")],
-                vec![count(pacsave), word(theme, " .pacsave")],
-                vec![word(theme, "merge with pacdiff")],
+                vec![count(files.len() - kept), word(theme, format!(" {new}"))],
+                vec![count(kept), word(theme, format!(" {old}"))],
+                vec![word(theme, kinds.hint)],
             ],
             word(theme, " · "),
             0,
             usize::from(width),
         );
-        let shown: Vec<&Pacnew> = files
+        let shown: Vec<&Leftover> = files
             .iter()
             .filter(|f| search.is_empty() || sw::find(&f.path, search).is_some())
             .collect();
@@ -929,9 +982,13 @@ fn pacnew_row(path: &str, date: &str, width: usize) -> (String, String) {
     (widgets::truncate(name, width), String::new())
 }
 
-impl Panel for PacnewPanel {
+impl Panel for LeftoversPanel {
     fn title(&self) -> &str {
-        ".pacnew files"
+        self.kinds().map_or("Config files", |k| k.title)
+    }
+
+    fn applies(&self) -> bool {
+        self.loader.manager.is_some()
     }
 
     fn card(&self) -> Option<Card> {
@@ -973,7 +1030,10 @@ mod tests {
 
     /// A loader already holding `slow` and `fast`, never touching the system.
     fn loaded(slow: Slow, fast: Fast) -> Loader {
-        let loader = Loader::new(&Config::default());
+        let loader = Loader {
+            manager: Some(Manager::Pacman),
+            ..Loader::new(&Config::default())
+        };
         loader.slow.start(move || Arc::new(slow));
         loader.fast.start(move || Arc::new(fast));
         loader.slow.wait_briefly(Duration::from_secs(2));
@@ -998,12 +1058,14 @@ mod tests {
                     total: 20.0,
                     slowest: vec![("slow.service".into(), 4.0), ("quick.service".into(), 0.35)],
                 }),
-                pacnew: vec![
-                    Pacnew {
+                leftovers: vec![
+                    Leftover {
+                        new: true,
                         path: "/etc/pacman.conf.pacnew".into(),
                         modified: now - 60,
                     },
-                    Pacnew {
+                    Leftover {
+                        new: false,
                         path: "/etc/x.pacsave".into(),
                         modified: now - 86_400 * 40,
                     },
@@ -1127,7 +1189,7 @@ mod tests {
 
     #[test]
     fn pacnew_files_with_search() {
-        let panel = PacnewPanel::new(sample(now()));
+        let panel = LeftoversPanel::new(sample(now()));
         let t = text(&panel.lines(Look::for_measuring(), "", 60, 6));
         assert!(
             t.starts_with("1 .pacnew · 1 .pacsave · merge with pacdiff"),
@@ -1157,6 +1219,7 @@ mod tests {
             }),
             next_cleanup: None,
             no_cache_dir: false,
+            has_log: true,
         }
     }
 
@@ -1272,6 +1335,36 @@ mod tests {
             pair("/etc/…/cachyos-v3-mirrorlist.pacnew", "Apr 11 18:17")
         );
         assert_eq!(row(36), pair("/etc/…/cachyos-v3-mirrorlist.pacnew", ""));
+    }
+
+    #[test]
+    fn cards_hide_without_what_they_report_on() {
+        let mut loader = sample(now());
+        loader.systemd = false;
+        loader.manager = None;
+        assert!(!BackupsPanel::new(loader.clone()).applies());
+        assert!(!FailedPanel::new(loader.clone()).applies());
+        assert!(!BootPanel::new(loader.clone()).applies());
+        assert!(!OrphansPanel::new(loader.clone()).applies());
+        assert!(!LeftoversPanel::new(loader.clone()).applies());
+        // Snapshots shows for a snapper config, or for snapshots in pacman's log.
+        let snapshots = |slow| SnapshotsPanel {
+            loader: loaded(slow, Fast::default()),
+            set_up: false,
+        };
+        assert!(!snapshots(Slow::default()).applies());
+        let logged = Slow {
+            snapshots: self::snapshots(Saved::Missing),
+            ..Slow::default()
+        };
+        assert!(snapshots(logged).applies());
+        // The wording follows the package manager.
+        loader.manager = Some(Manager::Dnf);
+        let panel = LeftoversPanel::new(loader);
+        assert!(panel.applies());
+        assert_eq!(panel.title(), ".rpmnew files");
+        let t = text(&panel.lines(Look::for_measuring(), "", 60, 6));
+        assert!(t.starts_with("1 .rpmnew · 1 .rpmsave"), "{t}");
     }
 
     #[test]

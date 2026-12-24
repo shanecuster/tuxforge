@@ -79,6 +79,8 @@ pub struct Snapshots {
     pub configured: bool,
     /// The list you saved.
     pub saved: Saved,
+    /// Whether this system has a pacman log, the only one snapshots are recorded in.
+    pub has_log: bool,
     /// Snapshots snap-pac recorded in pacman's log, oldest first.
     pub logged: Vec<Snapshot>,
     /// Snapper's limits; `None` when its config can't be read.
@@ -93,12 +95,12 @@ pub struct Snapshots {
 pub fn load() -> Snapshots {
     let config = Path::new("/etc/snapper/configs").join(CONFIG);
     let home = std::env::var("HOME").unwrap_or_default();
+    let log = crate::sw::pacman::read_log();
     let mut snapshots = Snapshots {
-        configured: config.exists(),
+        configured: set_up(),
         saved: saved(&cache_path()),
-        logged: crate::sw::pacman::read_log()
-            .map(|log| parse_log(&log))
-            .unwrap_or_default(),
+        has_log: log.is_some(),
+        logged: log.map(|log| parse_log(&log)).unwrap_or_default(),
         limits: std::fs::read_to_string(config)
             .ok()
             .map(|text| parse_limits(&text)),
@@ -124,6 +126,18 @@ fn tidy(description: &str, home: &str) -> String {
     } else {
         text
     }
+}
+
+/// Whether there is anything to show: a snapper config for `/`, or a list you saved. A
+/// config folder only root may look in counts, since snapper made it.
+pub fn set_up() -> bool {
+    let config = Path::new("/etc/snapper/configs").join(CONFIG);
+    let hidden = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
+    cache_path().exists()
+        || match config.metadata() {
+            Ok(_) => true,
+            Err(e) => hidden(&e),
+        }
 }
 
 /// Reads the cache file at `path`.

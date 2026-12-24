@@ -169,7 +169,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, with_name: bool) {
 /// number of card rows there are.
 fn grid(app: &mut App, area: Rect) -> panel::Grid {
     // Lay out once to learn the row count, keep the scroll inside it, then lay out for real.
-    let sizes = panel::measure(app.panels(), area, &app.search);
+    let sizes = panel::measure(&app.panels(), area, &app.search);
     let rows = panel::layout(&sizes, area, 0).rows;
     app.clamp_scroll(rows);
     panel::layout(&sizes, area, app.scroll())
@@ -180,8 +180,9 @@ fn draw_body(frame: &mut Frame, area: Rect, app: &mut App) -> bool {
     let grid = grid(app, area);
 
     let theme = app.theme;
+    let panels = app.panels();
     for &(index, area) in &grid.cards {
-        let panel = &app.panels()[index];
+        let panel = panels[index];
         // A panel with a card colour gets a border in that colour and its title as a filled
         // tag, so each card is recognisable at a glance. A panel without a colour stays plain.
         let (border, title, card) = match panel.card() {

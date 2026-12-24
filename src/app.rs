@@ -122,9 +122,13 @@ impl App {
         }
     }
 
-    /// The current view's panels, for drawing.
-    pub fn panels(&self) -> &[Box<dyn Panel>] {
-        &self.panels[self.view.index()]
+    /// The current view's panels that apply to this system, for drawing.
+    pub fn panels(&self) -> Vec<&dyn Panel> {
+        self.panels[self.view.index()]
+            .iter()
+            .map(|p| p.as_ref())
+            .filter(|p| p.applies())
+            .collect()
     }
 
     /// How many rows of cards the current view is scrolled down by.

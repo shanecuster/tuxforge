@@ -1,4 +1,4 @@
-//! Installed pacman packages.
+//! pacman systems: Arch, CachyOS and their relatives.
 //!
 //! Each installed package has a folder in pacman's local database
 //! (`/var/lib/pacman/local/<name>-<version>/`) whose `desc` file holds its name, version,
@@ -15,22 +15,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 
-/// One installed package.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Package {
-    /// The package name, e.g. "firefox".
-    pub name: String,
-    /// The installed version, e.g. "146.0-1".
-    pub version: String,
-    /// The one-line description.
-    pub description: String,
-    /// Installed size in bytes.
-    pub size: u64,
-    /// Installed on purpose (`true`) or pulled in as a dependency.
-    pub explicit: bool,
-    /// The repo it comes from ("core", "extra", ...), or `None` for a foreign package.
-    pub repo: Option<String>,
-}
+use super::manager::{Day, History, Install, Package, Upgrade};
+use crate::updates::{Outcome, parse_arrows, reason, run};
 
 /// Every installed package in name order, or `None` when this isn't a pacman system.
 pub fn installed() -> Option<Vec<Package>> {
@@ -57,7 +43,7 @@ pub fn installed() -> Option<Vec<Package>> {
 
 /// pacman's database folder: `DBPath` from `pacman-conf`, else the usual place. `None`
 /// when there is no local database at all.
-fn db_path() -> Option<PathBuf> {
+pub fn db_path() -> Option<PathBuf> {
     let configured = Command::new("pacman-conf")
         .arg("DBPath")
         .output()
@@ -117,39 +103,42 @@ fn parse_desc(text: &str) -> Option<Package> {
     })
 }
 
-/// How many packages each repo has, most first (ties by name). Foreign packages are left
-/// out.
-pub fn repo_counts(packages: &[Package]) -> Vec<(String, usize)> {
-    let mut counts: HashMap<&str, usize> = HashMap::new();
-    for p in packages {
-        if let Some(repo) = &p.repo {
-            *counts.entry(repo).or_default() += 1;
-        }
-    }
-    let mut list: Vec<(String, usize)> = counts
-        .into_iter()
-        .map(|(repo, n)| (repo.to_string(), n))
-        .collect();
-    list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    list
-}
-
-/// One "installed" entry from pacman's log.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Install {
-    /// The day it happened, as (year, month, day) in the log's local time.
-    pub date: (i32, u32, u32),
-    /// The package name.
-    pub name: String,
-}
-
-/// Every package installation in pacman's log, oldest first. Upgrades and removals are
-/// left out; a package installed twice appears twice. `None` when there's no log.
+/// Every installation and upgrade in pacman's log. `None` when there's no log.
 ///
 /// The log (`LogFile` from `pacman-conf`, usually `/var/log/pacman.log`) is readable by
 /// everyone and is a few megabytes at most; it runs in the background task.
-pub fn installs() -> Option<Vec<Install>> {
-    Some(parse_log(&read_log()?))
+pub fn history() -> Option<History> {
+    let log = read_log()?;
+    Some(History {
+        installs: parse_log(&log),
+        upgrades: upgrades(&log),
+        last_full: last_full_upgrade(&log),
+        mixed: false,
+    })
+}
+
+/// `pacman -Qdtq`: dependencies nothing needs (exit 1 means none).
+pub fn orphans() -> Option<Vec<String>> {
+    let (code, out, _) = run("pacman", &["-Qdtq"])?;
+    matches!(code, Some(0 | 1)).then(|| {
+        out.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect()
+    })
+}
+
+/// `checkupdates`: exit 0 with updates, 2 with none, anything else is a failure.
+pub fn check() -> Outcome {
+    let Some((code, out, err)) = run("checkupdates", &["--nocolor"]) else {
+        return Outcome::Unavailable("needs checkupdates (pacman-contrib)".into());
+    };
+    match code {
+        Some(0) => Outcome::Updates(parse_arrows(&out)),
+        Some(2) => Outcome::Updates(Vec::new()),
+        _ => Outcome::Failed(reason(&err, "checkupdates failed")),
+    }
 }
 
 /// pacman's log as text: `LogFile` from `pacman-conf`, else `/var/log/pacman.log`. `None`
@@ -168,29 +157,16 @@ pub fn read_log() -> Option<String> {
 }
 
 /// The (year, month, day) at the start of a log line ("[2026-07-18T..." or "[2019-01-02 ...").
-fn line_date(line: &str) -> Option<(i32, u32, u32)> {
+fn line_date(line: &str) -> Option<Day> {
     let date = line.get(1..11)?;
     let mut parts = date.split('-').map(|p| p.parse::<u32>().ok());
     let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
     Some((i32::try_from(year).ok()?, month, day))
 }
 
-/// One package upgrade from pacman's log.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Upgrade {
-    /// The day it happened, as (year, month, day).
-    pub date: (i32, u32, u32),
-    /// The package name.
-    pub name: String,
-    /// The version before.
-    pub old: String,
-    /// The version after.
-    pub new: String,
-}
-
 /// Every upgrade in the log, oldest first, from lines like
 /// `[2026-12-23T14:40:14-0500] [ALPM] upgraded vim (9.1-1 -> 9.1-2)`.
-pub fn upgrades(log: &str) -> Vec<Upgrade> {
+fn upgrades(log: &str) -> Vec<Upgrade> {
     log.lines()
         .filter_map(|line| {
             let rest = line.split_once("] [ALPM] upgraded ")?.1;
@@ -208,7 +184,7 @@ pub fn upgrades(log: &str) -> Vec<Upgrade> {
 
 /// When the last full system upgrade (`pacman -Syu`, or an AUR helper doing one) started:
 /// the date and the "HH:MM" time from its log line.
-pub fn last_full_upgrade(log: &str) -> Option<((i32, u32, u32), String)> {
+fn last_full_upgrade(log: &str) -> Option<(Day, String)> {
     let line = log
         .lines()
         .rev()
@@ -233,6 +209,7 @@ fn parse_log(text: &str) -> Vec<Install> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::manager::repo_counts;
     use super::*;
 
     const DESC: &str = "%NAME%\nlibfoo\n\n%VERSION%\n1.2-3\n\n%DESC%\nA test library\n\n\

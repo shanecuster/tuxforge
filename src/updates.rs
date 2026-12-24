@@ -3,8 +3,8 @@
 //!
 //! | Source   | Command                          | Notes |
 //! | -------- | -------------------------------- | ----- |
-//! | Repo     | `checkupdates`                   | From pacman-contrib. It syncs a *temporary copy* of the package databases (in `/tmp`), so the system's own databases are never touched. |
-//! | AUR      | `paru -Qua`, else `yay -Qua`     | Asks the AUR for newer versions of foreign packages. |
+//! | Repo     | depends on the package manager   | See [`Manager::check`]. Each works from a private copy of the package lists, so the system's own are never touched: `checkupdates` for pacman, or `apt-get`, `dnf` and `zypper` with their own cache folders. |
+//! | AUR      | `paru -Qua`, else `yay -Qua`     | Asks the AUR for newer versions of foreign packages. pacman systems only. |
 //! | Flatpak  | `flatpak remote-ls --updates`    | Apps and runtimes with newer versions on their remote. |
 //! | Firmware | `fwupdmgr get-updates --json`    | Only devices whose vendors publish to LVFS. "not available" without fwupd. |
 //!
@@ -20,6 +20,8 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+
+use crate::sw::manager::{Manager, on_path};
 
 /// Where updates come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +47,27 @@ impl Source {
             Source::Aur => "aur",
             Source::Flatpak => "flatpak",
             Source::Firmware => "firmware",
+        }
+    }
+
+    /// Whether this source has anything to do with this system, so its card is worth
+    /// showing. Firmware always is: any PC may have some, and without fwupd the card says how
+    /// to install it.
+    pub fn applies(self) -> bool {
+        match self {
+            Source::Repo => Manager::current().is_some(),
+            Source::Aur => Manager::current() == Some(Manager::Pacman),
+            Source::Flatpak => on_path("flatpak"),
+            Source::Firmware => true,
+        }
+    }
+
+    /// The package that provides this source's check, where one is all it takes.
+    pub fn provider(self, manager: Manager) -> Option<&'static str> {
+        match self {
+            Source::Repo if manager == Manager::Pacman => Some("pacman-contrib"),
+            Source::Firmware => Some("fwupd"),
+            _ => None,
         }
     }
 
@@ -89,7 +112,10 @@ pub struct Check {
 /// in a background task.
 pub fn check(source: Source) -> Check {
     let outcome = match source {
-        Source::Repo => check_repo(),
+        Source::Repo => match Manager::current() {
+            Some(manager) => manager.check(),
+            None => Outcome::Unavailable("no supported package manager".into()),
+        },
         Source::Aur => check_aur(),
         Source::Flatpak => check_flatpak(),
         Source::Firmware => check_firmware(),
@@ -113,7 +139,7 @@ pub fn now() -> u64 {
 
 /// How a command ended: its exit code (None if killed), stdout and stderr. `None` when the
 /// program isn't installed.
-fn run(program: &str, args: &[&str]) -> Option<(Option<i32>, String, String)> {
+pub(crate) fn run(program: &str, args: &[&str]) -> Option<(Option<i32>, String, String)> {
     let out = Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
@@ -128,7 +154,7 @@ fn run(program: &str, args: &[&str]) -> Option<(Option<i32>, String, String)> {
 }
 
 /// The last non-empty line of `text`, as a short reason for a failure.
-fn reason(text: &str, fallback: &str) -> String {
+pub(crate) fn reason(text: &str, fallback: &str) -> String {
     text.lines()
         .rev()
         .map(str::trim)
@@ -137,18 +163,6 @@ fn reason(text: &str, fallback: &str) -> String {
         .trim_start_matches("==> ")
         .trim_start_matches("error: ")
         .to_string()
-}
-
-/// `checkupdates`: exit 0 with updates, 2 with none, anything else is a failure.
-fn check_repo() -> Outcome {
-    let Some((code, out, err)) = run("checkupdates", &["--nocolor"]) else {
-        return Outcome::Unavailable("needs checkupdates (pacman-contrib)".into());
-    };
-    match code {
-        Some(0) => Outcome::Updates(parse_arrows(&out)),
-        Some(2) => Outcome::Updates(Vec::new()),
-        _ => Outcome::Failed(reason(&err, "checkupdates failed")),
-    }
 }
 
 /// `paru -Qua` (or `yay -Qua`): exit 0 with updates. Both exit 1 when there are none, so
@@ -168,7 +182,7 @@ fn check_aur() -> Outcome {
 
 /// Parses "name old -> new" lines (checkupdates, paru, yay). Trailing notes like
 /// "[ignored]" are dropped.
-fn parse_arrows(text: &str) -> Vec<Update> {
+pub(crate) fn parse_arrows(text: &str) -> Vec<Update> {
     text.lines()
         .filter_map(|line| {
             let words: Vec<&str> = line.split_whitespace().collect();
@@ -351,13 +365,63 @@ fn from_json(v: &Value) -> Option<Check> {
     })
 }
 
-/// Whether the running kernel has been replaced on disk by an upgrade, so a reboot is
-/// needed to use it (its modules folder is gone). Returns the running version when so.
+/// Why the kernel now running isn't the one it should be, or `None` when it is, in words that
+/// follow "Reboot needed".
+///
+/// pacman replaces the running kernel's modules, so their folder is gone. The others install
+/// the new kernel beside it, so a newer folder of the same kind is there. Debian and Ubuntu
+/// also leave a note when any upgrade wants a reboot.
 pub fn reboot_needed() -> Option<String> {
     let running = crate::facts::kernel()?;
-    let modules = PathBuf::from("/usr/lib/modules").join(&running);
+    let folders = std::fs::read_dir("/usr/lib/modules").ok();
+    let installed: Vec<String> = folders
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|f| f.path().join("kernel").is_dir() || f.file_name() == running.as_str())
+        .map(|f| f.file_name().to_string_lossy().into_owned())
+        .collect();
+    // On pacman systems, kernels side by side are different ones, not newer ones.
+    let side_by_side = Manager::current().is_some_and(|m| m != Manager::Pacman);
+    kernel_replaced(&running, &installed, side_by_side).or_else(|| {
+        std::path::Path::new("/run/reboot-required")
+            .exists()
+            .then(|| "an upgrade asked for it".into())
+    })
+}
+
+/// The kernel half of [`reboot_needed`], given the releases with a modules folder.
+fn kernel_replaced(running: &str, installed: &[String], side_by_side: bool) -> Option<String> {
+    if side_by_side {
+        let newest = installed
+            .iter()
+            .filter(|k| flavour(k) == flavour(running))
+            .max_by_key(|k| numbers(k))?;
+        return (numbers(newest) > numbers(running))
+            .then(|| format!("{newest} is installed, {running} is running"));
+    }
     // Only judge on systems that keep modules there at all.
-    (PathBuf::from("/usr/lib/modules").is_dir() && !modules.exists()).then_some(running)
+    let gone = !installed.is_empty() && !installed.iter().any(|k| k == running);
+    gone.then(|| format!("an upgrade replaced the running kernel {running}"))
+}
+
+/// What kind of kernel a release is: "generic" in "6.8.0-45-generic", empty for Fedora's
+/// "6.17.1-300.fc43.x86_64", whose last part starts with a number.
+fn flavour(release: &str) -> &str {
+    let last = release.rsplit('-').next().unwrap_or("");
+    if last.starts_with(|c: char| c.is_ascii_digit()) {
+        ""
+    } else {
+        last
+    }
+}
+
+/// The numbers in a release, for comparing two of the same kind.
+fn numbers(release: &str) -> Vec<u64> {
+    release
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse().ok())
+        .collect()
 }
 
 #[cfg(test)]
@@ -407,6 +471,29 @@ mod tests {
             "failed to sync"
         );
         assert_eq!(reason("", "fallback"), "fallback");
+    }
+
+    #[test]
+    fn a_newer_or_missing_kernel_needs_a_reboot() {
+        let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        // pacman: gone is replaced; another kernel beside it is just another kernel.
+        let arch = |running, names: &[&str]| kernel_replaced(running, &list(names), false);
+        assert_eq!(arch("7.4.0-1-x", &["7.4.0-1-x", "7.5.0-1-x"]), None);
+        assert!(arch("7.4.0-1-x", &["7.4.0-2-x"]).is_some());
+        assert_eq!(arch("7.4.0-1-x", &[]), None);
+        // The rest: a newer one of the same kind, comparing numbers rather than text.
+        let other = |running, names: &[&str]| kernel_replaced(running, &list(names), true);
+        let both = ["6.8.0-9-generic", "6.8.0-45-generic", "6.11.0-1-lowlatency"];
+        assert_eq!(
+            other("6.8.0-9-generic", &both).unwrap(),
+            "6.8.0-45-generic is installed, 6.8.0-9-generic is running"
+        );
+        assert_eq!(other("6.8.0-45-generic", &both), None);
+        let fedora = ["6.17.1-300.fc43.x86_64", "6.17.10-300.fc43.x86_64"];
+        assert!(other(fedora[0], &fedora).is_some());
+        assert_eq!(other(fedora[1], &fedora), None);
+        // A container shows the host's kernel and has no modules of its own.
+        assert_eq!(other("7.4.0-1-x", &[]), None);
     }
 
     #[test]

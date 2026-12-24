@@ -70,6 +70,14 @@ pub trait Panel {
     /// The card's title, drawn in its top border.
     fn title(&self) -> &str;
 
+    /// Whether this card has anything to do with this system. One that doesn't (AUR updates on
+    /// Debian, Flatpaks without flatpak) is left out. A card whose check failed, or that only
+    /// needs a tool installing, still applies: it says so. Asked on every draw, so it must
+    /// be cheap, and `refresh` is called either way.
+    fn applies(&self) -> bool {
+        true
+    }
+
     /// Which card colour this panel uses for its border, title, names and gradients.
     /// `None` (the default) draws a plain card.
     fn card(&self) -> Option<Card> {
@@ -117,8 +125,8 @@ pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Pa
         CpuPanel, DrivesPanel, GpuPanel, MemoryPanel, NetworkPanel, SensorsPanel,
     };
     use crate::panels::insights::{
-        BackupsPanel, BootPanel, FailedPanel, Loader as InsightsLoader, OrphansPanel, PacnewPanel,
-        SnapshotsPanel,
+        BackupsPanel, BootPanel, FailedPanel, LeftoversPanel, Loader as InsightsLoader,
+        OrphansPanel, SnapshotsPanel,
     };
     use crate::panels::overview::{SystemPanel, UsagePanel};
     use crate::panels::software::{
@@ -191,7 +199,7 @@ pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Pa
                 Box::new(SnapshotsPanel::new(loader.clone())),
                 // Fill cards: under the others, hidden first in small windows.
                 Box::new(BootPanel::new(loader.clone())),
-                Box::new(PacnewPanel::new(loader)),
+                Box::new(LeftoversPanel::new(loader)),
             ]
         }
         View::Commands => {
@@ -256,7 +264,7 @@ pub const MIN_CUT_HEIGHT: u16 = 3;
 /// Asks every panel for its size at the width its card will really get. Which cards share a
 /// row depends only on `wide` and `fill`, so the panels are asked once at full width to learn
 /// those, then again for each card that turns out narrower.
-pub fn measure(panels: &[Box<dyn Panel>], area: Rect, search: &str) -> Vec<Size> {
+pub fn measure(panels: &[&dyn Panel], area: Rect, search: &str) -> Vec<Size> {
     let mut sizes: Vec<Size> = panels.iter().map(|p| p.size(area, search)).collect();
     let fill: Vec<usize> = (0..sizes.len()).filter(|&i| sizes[i].fill).collect();
     let mut rows = card_rows(&sizes, area.width);
@@ -567,6 +575,7 @@ mod tests {
         ];
         for width in [80, 120, 150] {
             let area = Rect::new(0, 0, width, 5000);
+            let panels: Vec<&dyn Panel> = panels.iter().map(|p| p.as_ref()).collect();
             let sizes = measure(&panels, area, "");
             let grid = layout(&sizes, area, 0);
             assert_eq!(grid.cards.len(), panels.len());
