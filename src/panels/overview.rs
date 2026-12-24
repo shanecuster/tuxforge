@@ -3,19 +3,21 @@
 //! **Keeping idle CPU low:** nothing here runs a program or scans a directory. Each tick
 //! (once a second, and only while the Overview is on screen) reads three small kernel files:
 //! `/proc/stat` for CPU use, `/proc/meminfo` for RAM, and `/proc/uptime`. Disk space changes
-//! slowly, so it is re-read only every [`DISK_EVERY`] ticks. Slow facts (kernel, CPU model,
+//! slowly, so it is re-checked every five seconds, in the background (see [`mounts`]) so a
+//! slow disk can never freeze the screen. Slow facts (kernel, CPU model,
 //! install date) are read once, and again only on `r`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
-use sysinfo::{DiskRefreshKind, Disks, MemoryRefreshKind, System};
+use sysinfo::{MemoryRefreshKind, System};
 
 use crate::facts::{self, Installed};
 use crate::logo::{self, Art, Logo};
+use crate::mounts::{self, Kind, Mount, SpaceState};
 use crate::os::OsRelease;
 use crate::panel::{Ctx, Panel, Size};
 use crate::widgets::{self, GaugeColumns};
@@ -204,89 +206,20 @@ impl Panel for SystemPanel {
 /// The widest a gauge label (a mount point) may get before it is cut with "…".
 const MAX_LABEL: usize = 24;
 
-/// Disk space is re-read every this many ticks (seconds), since it changes slowly.
-pub const DISK_EVERY: u32 = 5;
+/// Free space and the mount list are re-read this often, since they change slowly.
+const DISK_EVERY: Duration = Duration::from_secs(5);
 
-/// One filesystem's space, ready to draw.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiskUse {
-    /// Where it's mounted, e.g. "/" or "/mnt/games".
-    pub mount: String,
-    /// Bytes in use.
-    pub used: u64,
-    /// The filesystem's size in bytes.
-    pub total: u64,
-}
-
-/// Whether a filesystem type is a network or user-space mount (NFS, SMB, sshfs, rclone and
-/// other `fuse.*` mounts). Their free space isn't a local disk's, and asking for it can stall
-/// for seconds when the connection is slow, so they are never queried. (`fuseblk`, used for
-/// local NTFS and exFAT drives, is a real disk and is kept.)
-pub fn is_network_fs(fs: &str) -> bool {
-    const NETWORK: [&str; 10] = [
-        "nfs",
-        "nfs4",
-        "cifs",
-        "smb3",
-        "smbfs",
-        "sshfs",
-        "9p",
-        "davfs",
-        "ceph",
-        "glusterfs",
-    ];
-    fs.starts_with("fuse.") || NETWORK.contains(&fs)
-}
-
-/// What [`pick_disks`] needs to know about one mounted filesystem.
-#[derive(Debug, Clone)]
-pub struct Mounted {
-    /// The device, e.g. "/dev/nvme0n1p2". btrfs subvolumes share one.
-    pub device: String,
-    /// The mount point.
-    pub mount: String,
-    /// Whether the kernel marks the drive as removable (USB sticks, the RP2040 macropad).
-    pub removable: bool,
-    /// Total bytes.
-    pub total: u64,
-    /// Free bytes.
-    pub available: u64,
-}
-
-/// Mount points under these are system plumbing (EFI, runtime, snaps, containers), not
-/// places you keep files, so the Overview leaves them out.
-const SKIPPED_MOUNTS: [&str; 6] = ["/boot", "/efi", "/run", "/snap", "/var/lib", "/proc"];
-
-/// The filesystems worth a gauge on the Overview: no removable drives (the Hardware view
-/// lists and labels those), no system plumbing, nothing empty, and each device once. A
-/// device mounted several times (btrfs subvolumes for `/`, `/home`, `/var/log`...) shows the
-/// same numbers everywhere, so only its shortest mount point is kept. `/` comes first.
-pub fn pick_disks(mounted: &[Mounted]) -> Vec<DiskUse> {
-    let skipped = |m: &str| {
-        SKIPPED_MOUNTS
-            .iter()
-            .any(|s| m == *s || m.starts_with(&format!("{s}/")))
-    };
-    let mut candidates: Vec<&Mounted> = mounted
+/// The filesystems worth a gauge on the Overview: local disks only (the Hardware view lists
+/// removable and network drives too, labelled), no system plumbing like `/boot`, and each
+/// filesystem once: btrfs subvolumes mounted at `/`, `/home`, `/var/log`... share the same
+/// space, so only the shortest point is kept. `/` comes first.
+pub fn pick_disks(all: &[Mount]) -> Vec<Mount> {
+    let local: Vec<Mount> = all
         .iter()
-        .filter(|m| !m.removable && m.total > 0 && !skipped(&m.mount))
+        .filter(|m| m.kind == Kind::Local && !mounts::is_system_point(&m.point))
+        .cloned()
         .collect();
-    // Shortest mount point first, so "/" wins over "/home" for the same device.
-    candidates.sort_by(|a, b| (a.mount.len(), &a.mount).cmp(&(b.mount.len(), &b.mount)));
-    let mut seen: Vec<&str> = Vec::new();
-    let mut picked = Vec::new();
-    for m in candidates {
-        if seen.contains(&m.device.as_str()) {
-            continue;
-        }
-        seen.push(&m.device);
-        picked.push(DiskUse {
-            mount: m.mount.clone(),
-            used: m.total.saturating_sub(m.available),
-            total: m.total,
-        });
-    }
-    picked
+    mounts::dedupe(&local).into_iter().map(|(m, _)| m).collect()
 }
 
 /// The live usage gauges.
@@ -294,15 +227,14 @@ pub struct UsagePanel {
     /// sysinfo's view of CPU and memory; `None` if it couldn't start (then the gauges say
     /// "not available").
     system: Option<System>,
-    /// sysinfo's list of mounted filesystems.
-    disks: Option<Disks>,
     /// CPU readings taken so far. CPU use is the change between two readings, so the first
     /// one can't give a number yet.
     cpu_samples: u32,
-    /// Ticks since disk space was last read.
-    ticks_since_disks: u32,
-    /// The disks to draw, from the last read.
-    disk_rows: Vec<DiskUse>,
+    /// The local filesystems to draw. Their space comes from the shared background probe,
+    /// so a slow disk can never freeze the screen.
+    disks: Vec<Mount>,
+    /// When the mount list was last read and space checks requested.
+    listed_at: Instant,
 }
 
 impl UsagePanel {
@@ -310,10 +242,9 @@ impl UsagePanel {
     pub fn new() -> UsagePanel {
         UsagePanel {
             system: System::new().ok(),
-            disks: None,
             cpu_samples: 0,
-            ticks_since_disks: 0,
-            disk_rows: Vec::new(),
+            disks: Vec::new(),
+            listed_at: Instant::now(),
         }
     }
 
@@ -326,30 +257,14 @@ impl UsagePanel {
         }
     }
 
-    /// Re-reads free space on the known disks and rebuilds the rows.
-    fn read_disks(&mut self) {
-        let Some(disks) = &mut self.disks else {
-            return;
-        };
-        // Read free space one local disk at a time; network mounts are skipped entirely so
-        // a slow server can never freeze the screen. (`Disks` derefs to a slice of `Disk`.)
-        let storage = DiskRefreshKind::nothing().with_storage();
-        let mut mounted = Vec::new();
-        for d in disks.iter_mut() {
-            if is_network_fs(&d.file_system().to_string_lossy()) {
-                continue;
-            }
-            d.refresh_specifics(storage);
-            mounted.push(Mounted {
-                device: d.name().to_string_lossy().into_owned(),
-                mount: d.mount_point().to_string_lossy().into_owned(),
-                removable: d.is_removable(),
-                total: d.total_space(),
-                available: d.available_space(),
-            });
+    /// Re-reads the mount list (from /proc, never touching the mounts) and asks the
+    /// background probe for any space checks that are due. Never waits.
+    fn update_disks(&mut self) {
+        self.disks = pick_disks(&mounts::read());
+        self.listed_at = Instant::now();
+        for disk in &self.disks {
+            mounts::probe().request(&disk.point, DISK_EVERY);
         }
-        self.disk_rows = pick_disks(&mounted);
-        self.ticks_since_disks = 0;
     }
 }
 
@@ -366,26 +281,26 @@ impl Panel for UsagePanel {
 
     /// Full width; one row each for CPU and RAM, a blank row, then one per disk.
     fn size(&self, _available: Rect) -> Size {
-        let disks = self.disk_rows.len().max(1) as u16;
+        let disks = self.disks.len().max(1) as u16;
         Size {
             height: 2 + 2 + 1 + disks,
             wide: true,
         }
     }
 
-    /// Re-lists the mounted filesystems (picking up new mounts) and takes fresh readings.
-    /// The list is read without sizes; [`UsagePanel::read_disks`] then reads only local ones.
+    /// Re-lists the mounts and takes fresh readings. Waits a moment (at most 150 ms) so local
+    /// disks, which answer in microseconds, are ready for the first frame.
     fn refresh(&mut self) {
-        self.disks = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing()).ok();
-        self.read_disks();
+        self.update_disks();
+        let points: Vec<&str> = self.disks.iter().map(|d| d.point.as_str()).collect();
+        mounts::probe().wait_briefly(&points, Duration::from_millis(150));
         self.sample();
     }
 
     fn tick(&mut self) {
         self.sample();
-        self.ticks_since_disks += 1;
-        if self.ticks_since_disks >= DISK_EVERY {
-            self.read_disks();
+        if self.listed_at.elapsed() >= DISK_EVERY {
+            self.update_disks();
         }
     }
 
@@ -422,19 +337,25 @@ impl Panel for UsagePanel {
                 rows.push(("RAM".into(), None, String::new()));
             }
         }
-        if self.disk_rows.is_empty() {
+        if self.disks.is_empty() {
             rows.push(("Disk".into(), None, String::new()));
         }
-        for disk in &self.disk_rows {
-            rows.push((
-                disk.mount.clone(),
-                Some(disk.used as f64 / disk.total as f64),
-                format!(
-                    "{} / {}",
-                    facts::format_bytes(disk.used),
-                    facts::format_bytes(disk.total)
+        for disk in &self.disks {
+            let label = mounts::display_point(&disk.point);
+            rows.push(match mounts::probe().state(&disk.point) {
+                SpaceState::Ready(space) => (
+                    label,
+                    Some(space.ratio()),
+                    format!(
+                        "{} / {}",
+                        facts::format_bytes(space.used()),
+                        facts::format_bytes(space.total)
+                    ),
                 ),
-            ));
+                SpaceState::Checking => (label, None, "checking…".into()),
+                SpaceState::NotResponding => (label, None, "not responding".into()),
+                SpaceState::Failed => (label, None, "can't read".into()),
+            });
         }
         let columns = GaugeColumns::fit(
             rows.iter().map(|(l, _, d)| (l.as_str(), d.as_str())),
@@ -459,62 +380,40 @@ impl Panel for UsagePanel {
 mod tests {
     use super::*;
 
-    /// A mounted filesystem for the tests: 100 bytes, 25 free.
-    fn m(device: &str, mount: &str, removable: bool) -> Mounted {
-        Mounted {
-            device: device.into(),
-            mount: mount.into(),
-            removable,
-            total: 100,
-            available: 25,
+    /// A mount for the tests.
+    fn m(source: &str, point: &str, kind: Kind) -> Mount {
+        Mount {
+            source: source.into(),
+            point: point.into(),
+            fs: "btrfs".into(),
+            kind,
         }
     }
 
     #[test]
     fn btrfs_subvolumes_show_once_and_root_comes_first() {
         let list = [
-            m("/dev/nvme0n1p2", "/home", false),
-            m("/dev/nvme0n1p2", "/var/log", false),
-            m("/dev/nvme0n1p2", "/", false),
-            m("/dev/nvme1n1p1", "/mnt/games", false),
+            m("/dev/nvme0n1p2", "/home", Kind::Local),
+            m("/dev/nvme0n1p2", "/var/log", Kind::Local),
+            m("/dev/nvme0n1p2", "/", Kind::Local),
+            m("/dev/nvme1n1p1", "/mnt/games", Kind::Local),
         ];
-        let mounts: Vec<String> = pick_disks(&list).into_iter().map(|d| d.mount).collect();
-        assert_eq!(mounts, ["/", "/mnt/games"]);
+        let points: Vec<String> = pick_disks(&list).into_iter().map(|d| d.point).collect();
+        assert_eq!(points, ["/", "/mnt/games"]);
     }
 
     #[test]
-    fn removable_drives_and_system_mounts_are_left_out() {
+    fn removable_network_and_system_mounts_are_left_out() {
         let list = [
-            m("/dev/nvme0n1p2", "/", false),
-            m("/dev/sda1", "/run/media/me/CIRCUITPY", true),
-            m("/dev/sdb1", "/mnt/usb", true),
-            m("/dev/nvme0n1p1", "/boot", false),
-            m("/dev/nvme0n1p9", "/boot/efi", false),
-            m("/dev/loop0", "/snap/core/1", false),
+            m("/dev/nvme0n1p2", "/", Kind::Local),
+            m("/dev/sda1", "/run/media/me/CIRCUITPY", Kind::Removable),
+            m("GoogleDrive:", "/home/me/GoogleDrive", Kind::Network),
+            m("/dev/nvme0n1p1", "/boot", Kind::Local),
+            m("/dev/nvme0n1p9", "/boot/efi", Kind::Local),
         ];
         let picked = pick_disks(&list);
         assert_eq!(picked.len(), 1);
-        assert_eq!(picked[0].used, 75);
-        // "/bootleg" is not under "/boot".
-        let picked = pick_disks(&[m("/dev/x", "/bootleg", false)]);
-        assert_eq!(picked.len(), 1);
-    }
-
-    #[test]
-    fn network_and_fuse_mounts_count_as_network_but_fuseblk_does_not() {
-        for fs in ["fuse.rclone", "fuse.sshfs", "nfs4", "cifs"] {
-            assert!(is_network_fs(fs), "{fs}");
-        }
-        for fs in ["btrfs", "ext4", "fuseblk", "vfat"] {
-            assert!(!is_network_fs(fs), "{fs}");
-        }
-    }
-
-    #[test]
-    fn empty_filesystems_are_left_out() {
-        let mut empty = m("/dev/x", "/data", false);
-        empty.total = 0;
-        assert!(pick_disks(&[empty]).is_empty());
+        assert_eq!(picked[0].point, "/");
     }
 
     #[test]

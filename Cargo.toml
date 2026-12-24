@@ -21,8 +21,17 @@ anyhow = "1"
 # Dates and local time: the title's tagline date and the OS age. Only the local clock is
 # needed, so the default features (serde, wasm and so on) stay off.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Direct access to two C library calls std doesn't offer: `statvfs` (free space on a mount,
+# run in a background thread so a slow mount can't freeze the screen) and `getifaddrs`
+# (the IP addresses of each network interface). Already in the build through sysinfo.
+libc = "0.2"
 # Terminal UI toolkit: layouts, borders, gauges, charts. It re-exports crossterm
 # (`ratatui::crossterm`), which reads the keyboard and controls the terminal, so we
 # don't list crossterm separately and can never end up with two versions of it.
 ratatui = "0.30"
-sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk"] }
+# Reads the JSON that `busctl` prints for UDisks2 (drive health without root).
+serde_json = "1"
+# CPU use per core and frequencies. Only the "system" part is built: mounts are read from
+# /proc/self/mounts by tuxforge itself, because sysinfo's disk listing stat()s every mount
+# and could hang on a dead network share.
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }

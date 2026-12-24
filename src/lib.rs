@@ -5,6 +5,9 @@
 //! - [`config`]  `~/.config/tuxforge/tuxforge.conf`: reading it and saving the theme.
 //! - [`privacy`] screenshot mode's rule for hiding hostnames, IPs, MACs and serials.
 //! - [`os`]      the distro's identity from `/etc/os-release`.
+//! - [`background`] running slow work (D-Bus, lspci, free space) off the main thread.
+//! - [`mounts`]  mounted filesystems, and free space checks that can't freeze the screen.
+//! - [`hw`]      readers for the Hardware view: GPUs, memory, drives, network, sensors.
 //! - [`facts`]   small system facts (kernel, uptime, install date) and number formatting.
 //! - [`logo`]    the distro logos (art from fastfetch) and picking one.
 //! - [`widgets`] shared drawing helpers: gauges and label/value rows.
@@ -19,11 +22,14 @@
 //! `main.rs` only sets up the terminal and runs the loop; everything testable lives here.
 
 pub mod app;
+pub mod background;
 pub mod banner;
 pub mod config;
 pub mod facts;
 pub mod footer;
+pub mod hw;
 pub mod logo;
+pub mod mounts;
 pub mod os;
 pub mod panel;
 pub mod panels;

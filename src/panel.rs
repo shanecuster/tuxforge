@@ -10,6 +10,7 @@
 
 use ratatui::{Frame, layout::Rect};
 
+use crate::config::Config;
 use crate::theme::Theme;
 use crate::view::View;
 
@@ -133,31 +134,28 @@ impl Panel for Placeholder {
 
 /// The panels that make up `view`, in reading order.
 ///
-/// Views not built yet are filled with [`Placeholder`]s; steps 4-7 swap each one for the
-/// real panel.
-pub fn for_view(view: View) -> Vec<Box<dyn Panel>> {
+/// `config` carries settings some panels need (the public IP switch). Views not built yet
+/// are filled with [`Placeholder`]s; steps 5-7 swap each one for the real panel.
+pub fn for_view(view: View, config: &Config) -> Vec<Box<dyn Panel>> {
+    use crate::panels::hardware::{
+        CpuPanel, DrivesPanel, GpuPanel, MemoryPanel, NetworkPanel, SensorsPanel,
+    };
     use crate::panels::overview::{SystemPanel, UsagePanel};
 
     let list: Vec<Placeholder> = match view {
         View::Overview => {
             return vec![Box::new(SystemPanel::new()), Box::new(UsagePanel::new())];
         }
-        View::Hardware => vec![
-            Placeholder::wide("CPU", "Per-core usage heatmap and frequency.", 4),
-            Placeholder::new("GPUs", "Every graphics card, its driver and VRAM.", 4),
-            Placeholder::new(
-                "Memory",
-                "RAM use, speed, slots and module temperatures.",
-                4,
-            ),
-            Placeholder::new(
-                "Drives",
-                "Used and free space, health; removable drives marked.",
-                4,
-            ),
-            Placeholder::new("Network", "Interfaces and IP addresses.", 4),
-            Placeholder::new("Temperatures", "Every hwmon sensor.", 4),
-        ],
+        View::Hardware => {
+            return vec![
+                Box::new(CpuPanel::new()),
+                Box::new(GpuPanel::new()),
+                Box::new(MemoryPanel::new()),
+                Box::new(DrivesPanel::new()),
+                Box::new(NetworkPanel::new(config)),
+                Box::new(SensorsPanel::new()),
+            ];
+        }
         View::Software => vec![
             Placeholder::new(
                 "Repo packages",
@@ -198,6 +196,13 @@ pub const MAX_COLUMNS: u16 = 3;
 /// How many columns of cards fit in `width` terminal columns (always at least one).
 pub fn columns_for(width: u16) -> u16 {
     (width / MIN_CARD_WIDTH).clamp(1, MAX_COLUMNS)
+}
+
+/// About how wide a normal (not wide) card will be in a view `width` columns wide: the
+/// width split between [`columns_for`] cards. A card alone on the last row is wider, so a
+/// panel sized with this may get a spare line, never too few.
+pub fn card_width_estimate(width: u16) -> u16 {
+    width / columns_for(width)
 }
 
 /// The result of laying out one view's cards.
@@ -301,7 +306,10 @@ mod tests {
     #[test]
     fn every_view_has_panels() {
         for view in View::ALL {
-            assert!(!for_view(view).is_empty(), "{view:?}");
+            assert!(
+                !for_view(view, &crate::config::Config::default()).is_empty(),
+                "{view:?}"
+            );
         }
     }
 

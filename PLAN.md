@@ -44,6 +44,7 @@ The whole app runs as a normal user and never runs `sudo`. These sources were co
 | RAM temperatures | `spd5118` hwmon sensors | Readable without root |
 | GPUs | `/sys` (`amdgpu`, `i915`/`xe`, `nouveau`/`nvidia`), `lspci` | NVIDIA cards listed with basic info; NVML skipped in v1 |
 | Drives and health | `/sys`, mounts, UDisks2 over D-Bus | UDisks2 gives NVMe temperature, power-on hours and warnings without root. USB drives (like the RP2040 macropad) are labeled removable. |
+| Mounts and free space | `/proc/self/mounts`, then `statvfs` in a background thread per mount | The list never touches the mounts. A space check still running after 2 s shows “not responding”, so a dead network share can’t freeze the screen. Removable and network mounts are listed and labelled on the Hardware view; the Overview shows local disks only. |
 | Repo and AUR packages | `pacman -Q`, `pacman -Qm` | `-Qm` also lists other non-repo installs |
 | Flatpaks | `flatpak list` |  |
 | AppImages | Scan of common folders and `.desktop` files | No central registry, so some may be missed |

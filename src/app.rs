@@ -67,6 +67,11 @@ pub struct App {
 impl App {
     /// Builds the app from the loaded settings. `config_path` is where theme changes are saved.
     pub fn new(config: Config, config_path: PathBuf) -> App {
+        // Each view's panels, built before `config` moves into the struct.
+        let panels = View::ALL
+            .iter()
+            .map(|&v| panel::for_view(v, &config))
+            .collect();
         let mut app = App {
             view: View::Overview,
             theme: theme::find_or_default(&config.theme),
@@ -78,7 +83,7 @@ impl App {
             os: OsRelease::load(),
             config,
             config_path,
-            panels: View::ALL.iter().map(|&v| panel::for_view(v)).collect(),
+            panels,
             loaded: [false; View::ALL.len()],
             scroll: [0; View::ALL.len()],
             should_quit: false,
