@@ -11,8 +11,9 @@
 use ratatui::{Frame, layout::Rect};
 
 use crate::config::Config;
-use crate::theme::Theme;
+use crate::theme::{Card, Rgb, Theme};
 use crate::view::View;
+use crate::widgets::Look;
 
 /// What every panel can read while drawing: the colours, and the screen-wide switches.
 pub struct Ctx<'a> {
@@ -22,6 +23,18 @@ pub struct Ctx<'a> {
     pub screenshot: bool,
     /// The `/` search text, empty when there is none. Panels with lists filter by it.
     pub search: &'a str,
+    /// This card's own colour (see [`Panel::card`]).
+    pub card: Rgb,
+}
+
+impl Ctx<'_> {
+    /// The theme and this card's colour together, for the drawing helpers.
+    pub fn look(&self) -> Look<'_> {
+        Look {
+            theme: self.theme,
+            card: self.card,
+        }
+    }
 }
 
 /// How much room a panel wants.
@@ -47,6 +60,12 @@ impl Default for Size {
 pub trait Panel {
     /// The card's title, drawn in its top border.
     fn title(&self) -> &str;
+
+    /// Which card colour this panel uses for its border, title, names and gradients.
+    /// `None` (the default, for placeholders) draws a plain card.
+    fn card(&self) -> Option<Card> {
+        None
+    }
 
     /// How much room the panel wants, given the `available` area for the whole view. Called on
     /// every draw, so it may change with the data or the window size.

@@ -156,25 +156,40 @@ fn draw_body(frame: &mut Frame, area: Rect, app: &mut App) -> bool {
     let grid = grid(app, area);
 
     let theme = app.theme;
-    let ctx = Ctx {
-        theme,
-        screenshot: app.screenshot,
-        search: &app.search,
-    };
-    for &(index, card) in &grid.cards {
+    for &(index, area) in &grid.cards {
         let panel = &app.panels()[index];
-        // One column of padding keeps panel text off the border.
-        let block = Block::bordered()
-            .padding(Padding::horizontal(1))
-            .border_style(Style::new().fg(color(theme.border)))
-            .title(Span::styled(
-                format!(" {} ", panel.title()),
+        // A panel with a card colour gets a border in that colour and its title as a filled
+        // tag, so each card is recognisable at a glance. Placeholders stay plain.
+        let (border, title, card) = match panel.card() {
+            Some(card) => {
+                let rgb = theme.card(card);
+                let title = Style::new()
+                    .fg(color(theme.bg))
+                    .bg(color(rgb))
+                    .add_modifier(Modifier::BOLD);
+                (rgb, title, rgb)
+            }
+            None => (
+                theme.border,
                 Style::new()
                     .fg(color(theme.accent))
                     .add_modifier(Modifier::BOLD),
-            ));
-        let inner = block.inner(card);
-        frame.render_widget(block, card);
+                theme.accent,
+            ),
+        };
+        // One column of padding keeps panel text off the border.
+        let block = Block::bordered()
+            .padding(Padding::horizontal(1))
+            .border_style(Style::new().fg(color(border)))
+            .title(Span::styled(format!(" {} ", panel.title()), title));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let ctx = Ctx {
+            theme,
+            screenshot: app.screenshot,
+            search: &app.search,
+            card,
+        };
         panel.render(frame, inner, &ctx);
     }
     grid.more_below
@@ -332,6 +347,88 @@ mod tests {
         assert!(footer.contains("q quit"), "{footer}");
         // 20 rows can't hold both Overview cards, so "more" shows, on its own terms.
         assert!(footer.contains("↓ more (j/k)"), "{footer}");
+    }
+
+    /// Renders `view` in `theme` and returns the buffer.
+    fn render_buffer(view: View, theme: &'static crate::theme::Theme) -> Buffer {
+        let mut app = app();
+        app.theme = theme;
+        app.handle_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Char(view.key()),
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        ));
+        // Two ticks so live numbers (CPU use) are filled in.
+        app.tick();
+        app.tick();
+        let mut terminal = Terminal::new(TestBackend::new(160, 80)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    /// The background colour of the first cell of `title` (a card's title tag) in `buffer`.
+    fn title_background(buffer: &Buffer, title: &str) -> Option<ratatui::style::Color> {
+        let width = buffer.area.width as usize;
+        let tag = format!(" {title} ");
+        for (y, row) in buffer.content().chunks(width).enumerate() {
+            let text: Vec<&str> = row.iter().map(|c| c.symbol()).collect();
+            let line = text.concat();
+            if let Some(byte) = line.find(&tag) {
+                // Convert the byte offset to a cell index (symbols may be multi-byte).
+                let x = line[..byte].chars().count();
+                return Some(buffer[(x as u16, y as u16)].bg);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn every_theme_gives_each_card_its_own_colour() {
+        use crate::theme::Card;
+        let hardware = [
+            ("CPU", Card::Cpu),
+            ("GPUs", Card::Gpus),
+            ("Memory", Card::Memory),
+            ("Drives", Card::Drives),
+            ("Network", Card::Network),
+            ("Temperatures", Card::Temperatures),
+        ];
+        for theme in THEMES {
+            let buffer = render_buffer(View::Hardware, theme);
+            for (title, card) in hardware {
+                assert_eq!(
+                    title_background(&buffer, title),
+                    Some(color(theme.card(card))),
+                    "{}: {title}",
+                    theme.name
+                );
+            }
+            // Card colours are what the screen is made of, not the status colours: count
+            // cells by foreground colour.
+            let count = |rgbs: &[crate::theme::Rgb]| {
+                buffer
+                    .content()
+                    .iter()
+                    .filter(|c| rgbs.iter().any(|rgb| c.fg == color(*rgb)))
+                    .count()
+            };
+            let cards = count(&theme.cards);
+            let status = count(&[theme.ok, theme.warn, theme.danger]);
+            assert!(
+                cards > 2 * status,
+                "{}: {cards} card cells vs {status} status cells",
+                theme.name
+            );
+
+            let overview = render_buffer(View::Overview, theme);
+            assert_eq!(
+                title_background(&overview, "System"),
+                Some(color(theme.card(Card::Network)))
+            );
+            assert_eq!(
+                title_background(&overview, "Usage"),
+                Some(color(theme.card(Card::Cpu)))
+            );
+        }
     }
 
     #[test]

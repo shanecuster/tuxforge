@@ -84,6 +84,42 @@ pub struct Theme {
     /// (blue, orange, green, purple, ...). They colour chart series and bars.
     /// Fewer than 12 is fine: see [`Theme::category_color`] for how extra slots are made.
     pub accents: &'static [Rgb],
+    /// Each card's own colour, in [`Card`] order, for its border, title, names and graph
+    /// gradients. Picked from the theme's own palette (or blends of two of its colours) so
+    /// that no two look alike and none reads as the green, yellow or red that only ever mean
+    /// health and load. A test checks all of that for every theme.
+    pub cards: [Rgb; 6],
+}
+
+/// The cards that have their own colour. The Overview's System card shares the Network
+/// colour (the two are never on screen together) and its Usage rows use the CPU, Memory
+/// and Drives colours, so the views match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Card {
+    /// The CPU card, and CPU rows elsewhere.
+    Cpu,
+    /// The GPUs card.
+    Gpus,
+    /// The Memory card, and RAM rows elsewhere.
+    Memory,
+    /// The Drives card, and disk rows elsewhere.
+    Drives,
+    /// The Network card, and the Overview's System card.
+    Network,
+    /// The Temperatures card.
+    Temperatures,
+}
+
+impl Card {
+    /// Every card, in the order of [`Theme::cards`].
+    pub const ALL: [Card; 6] = [
+        Card::Cpu,
+        Card::Gpus,
+        Card::Memory,
+        Card::Drives,
+        Card::Network,
+        Card::Temperatures,
+    ];
 }
 
 /// The default theme (the owner's favourite, as in tuxwire and zerohour).
@@ -113,6 +149,15 @@ pub const THEMES: &[Theme] = &[
             Rgb::hex(0x83c092),
             Rgb::hex(0xe67e80),
         ],
+        // Card colours: blue, orange, purple, aqua; deep blue and magenta from Everforest's light palette.
+        cards: [
+            Rgb::hex(0x7fbbb3),
+            Rgb::hex(0xe69875),
+            Rgb::hex(0xd699b6),
+            Rgb::hex(0x83c092),
+            Rgb::hex(0x3a94c5),
+            Rgb::hex(0xdf69ba),
+        ],
     },
     // https://draculatheme.com/contribute
     Theme {
@@ -136,6 +181,15 @@ pub const THEMES: &[Theme] = &[
             Rgb::hex(0xff79c6),
             Rgb::hex(0xff5555),
         ],
+        // Card colours: cyan, orange, purple, pink, comment blue, and a cyan-purple blend.
+        cards: [
+            Rgb::hex(0x8be9fd),
+            Rgb::hex(0xffb86c),
+            Rgb::hex(0xbd93f9),
+            Rgb::hex(0xff79c6),
+            Rgb::hex(0x6272a4),
+            Rgb::hex(0xa4befb),
+        ],
     },
     // https://github.com/morhetz/gruvbox (dark)
     Theme {
@@ -158,6 +212,15 @@ pub const THEMES: &[Theme] = &[
             Rgb::hex(0xfabd2f),
             Rgb::hex(0x8ec07c),
             Rgb::hex(0xfb4934),
+        ],
+        // Card colours: blue, orange, purple, aqua, and the darker blue and purple.
+        cards: [
+            Rgb::hex(0x83a598),
+            Rgb::hex(0xfe8019),
+            Rgb::hex(0xd3869b),
+            Rgb::hex(0x8ec07c),
+            Rgb::hex(0x458588),
+            Rgb::hex(0xb16286),
         ],
     },
     // https://catppuccin.com/palette (Mocha)
@@ -183,6 +246,15 @@ pub const THEMES: &[Theme] = &[
             Rgb::hex(0xf38ba8),
             Rgb::hex(0xf5c2e7),
         ],
+        // Card colours: blue, peach, mauve, teal, pink, sapphire.
+        cards: [
+            Rgb::hex(0x89b4fa),
+            Rgb::hex(0xfab387),
+            Rgb::hex(0xcba6f7),
+            Rgb::hex(0x94e2d5),
+            Rgb::hex(0xf5c2e7),
+            Rgb::hex(0x74c7ec),
+        ],
     },
     // https://www.nordtheme.com/docs/colors-and-palettes
     Theme {
@@ -205,6 +277,15 @@ pub const THEMES: &[Theme] = &[
             Rgb::hex(0xebcb8b),
             Rgb::hex(0x8fbcbb),
             Rgb::hex(0xbf616a),
+        ],
+        // Card colours: frost blue, orange, purple, frost teal, dark frost blue, and a light purple.
+        cards: [
+            Rgb::hex(0x81a1c1),
+            Rgb::hex(0xd08770),
+            Rgb::hex(0xb48ead),
+            Rgb::hex(0x8fbcbb),
+            Rgb::hex(0x5e81ac),
+            Rgb::hex(0xd2bbcd),
         ],
     },
     // https://ethanschoonover.com/solarized/ (dark)
@@ -230,6 +311,15 @@ pub const THEMES: &[Theme] = &[
             Rgb::hex(0xdc322f),
             Rgb::hex(0xd33682),
         ],
+        // Card colours: blue, magenta, violet, cyan, a light blue, and a magenta-violet blend.
+        cards: [
+            Rgb::hex(0x268bd2),
+            Rgb::hex(0xd33682),
+            Rgb::hex(0x6c71c4),
+            Rgb::hex(0x2aa198),
+            Rgb::hex(0x67aedf),
+            Rgb::hex(0xa054a3),
+        ],
     },
     // https://github.com/folke/tokyonight.nvim (night)
     Theme {
@@ -253,6 +343,15 @@ pub const THEMES: &[Theme] = &[
             Rgb::hex(0x73daca),
             Rgb::hex(0xf7768e),
             Rgb::hex(0x7dcfff),
+        ],
+        // Card colours: blue, orange, magenta, teal, cyan, and a light magenta.
+        cards: [
+            Rgb::hex(0x7aa2f7),
+            Rgb::hex(0xff9e64),
+            Rgb::hex(0xbb9af7),
+            Rgb::hex(0x73daca),
+            Rgb::hex(0x7dcfff),
+            Rgb::hex(0xd6c2fa),
         ],
     },
     // https://catppuccin.com/palette (Macchiato, tuxwire's current look)
@@ -278,10 +377,24 @@ pub const THEMES: &[Theme] = &[
             Rgb::hex(0xed8796),
             Rgb::hex(0xf5bde6),
         ],
+        // Card colours: blue, peach, mauve, teal, pink, sapphire.
+        cards: [
+            Rgb::hex(0x8aadf4),
+            Rgb::hex(0xf5a97f),
+            Rgb::hex(0xc6a0f6),
+            Rgb::hex(0x8bd5ca),
+            Rgb::hex(0xf5bde6),
+            Rgb::hex(0x7dc4e4),
+        ],
     },
 ];
 
 impl Theme {
+    /// The colour of `card`.
+    pub fn card(&self, card: Card) -> Rgb {
+        self.cards[card as usize]
+    }
+
     /// The colour of the category at `index` (its place in the config order); `None` is the
     /// quiet "Other" colour.
     ///
@@ -346,6 +459,36 @@ pub fn luminance(c: Rgb) -> f64 {
         }
     };
     0.2126 * lin(c.0) + 0.7152 * lin(c.1) + 0.0722 * lin(c.2)
+}
+
+/// A colour in CIELAB (lightness, green-red, blue-yellow), where straight-line distance
+/// roughly matches how different two colours look. Used by the tests on card colours.
+pub fn lab(c: Rgb) -> (f64, f64, f64) {
+    let lin = |v: u8| {
+        let s = f64::from(v) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let (r, g, b) = (lin(c.0), lin(c.1), lin(c.2));
+    // sRGB to XYZ, scaled by the D65 white point.
+    let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047;
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883;
+    let f = |t: f64| {
+        if t > 0.008856 {
+            t.cbrt()
+        } else {
+            7.787 * t + 16.0 / 116.0
+        }
+    };
+    (
+        116.0 * f(y) - 16.0,
+        500.0 * (f(x) - f(y)),
+        200.0 * (f(y) - f(z)),
+    )
 }
 
 /// WCAG contrast ratio between two colours (1 = identical, 21 = black on white).
@@ -443,6 +586,58 @@ mod tests {
                     t.name
                 );
             }
+        }
+    }
+
+    /// How different two colours look (CIE76 distance in Lab; about 2.3 is just noticeable).
+    fn delta_e(a: Rgb, b: Rgb) -> f64 {
+        let (x, y) = (lab(a), lab(b));
+        ((x.0 - y.0).powi(2) + (x.1 - y.1).powi(2) + (x.2 - y.2).powi(2)).sqrt()
+    }
+
+    /// A colour's hue angle in degrees and its chroma (how colourful it is).
+    fn hue_chroma(c: Rgb) -> (f64, f64) {
+        let (_, a, b) = lab(c);
+        (b.atan2(a).to_degrees().rem_euclid(360.0), a.hypot(b))
+    }
+
+    #[test]
+    fn card_colours_differ_and_never_look_like_status_colours() {
+        for t in THEMES {
+            for (i, a) in t.cards.iter().enumerate() {
+                // Readable as text and borders on the background.
+                assert!(contrast(*a, t.bg) >= 3.0, "{}: card {i} contrast", t.name);
+                // Clearly different from every other card.
+                for (j, b) in t.cards.iter().enumerate().skip(i + 1) {
+                    // 13 is clearly visible; Nord's tight palette needs its two frost blues.
+                    assert!(
+                        delta_e(*a, *b) >= 13.0,
+                        "{}: cards {i} and {j} too alike",
+                        t.name
+                    );
+                }
+                // Not the hue of green, yellow or red, which only mean health and load.
+                let (hue, chroma) = hue_chroma(*a);
+                for status in [t.ok, t.warn, t.danger] {
+                    let (status_hue, _) = hue_chroma(status);
+                    let gap = (hue - status_hue)
+                        .abs()
+                        .min(360.0 - (hue - status_hue).abs());
+                    assert!(
+                        chroma < 15.0 || gap >= 20.0,
+                        "{}: card {i} looks like a status colour",
+                        t.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn card_lookup_follows_the_enum_order() {
+        let t = &THEMES[0];
+        for (i, card) in Card::ALL.iter().enumerate() {
+            assert_eq!(t.card(*card), t.cards[i]);
         }
     }
 

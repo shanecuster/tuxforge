@@ -32,8 +32,8 @@ use crate::hw::{read, read_i64};
 use crate::mounts::{self, Kind, Mount, SpaceState};
 use crate::panel::{self, Ctx, Panel, Size};
 use crate::privacy::{self, Private};
-use crate::theme::{THEMES, Theme, color};
-use crate::widgets::{self, GaugeColumns};
+use crate::theme::{Card, Theme, color};
+use crate::widgets::{self, GaugeColumns, Look};
 
 /// Columns lost to a card's border (2) and padding (2).
 const CARD_CHROME: u16 = 4;
@@ -135,7 +135,8 @@ impl CpuPanel {
     }
 
     /// The panel's text at `width` columns.
-    fn lines(&self, theme: &Theme, width: u16) -> Vec<Line<'static>> {
+    fn lines(&self, look: Look, width: u16) -> Vec<Line<'static>> {
+        let theme = look.theme;
         let Some(system) = &self.system else {
             return vec![muted(theme, "not available")];
         };
@@ -145,7 +146,7 @@ impl CpuPanel {
         let mut items = vec![vec![Span::styled(
             self.model.clone().unwrap_or_else(|| "CPU".into()),
             Style::new()
-                .fg(color(theme.fg))
+                .fg(color(look.card))
                 .add_modifier(Modifier::BOLD),
         )]];
         let mhz: Vec<u64> = cpus
@@ -192,7 +193,7 @@ impl CpuPanel {
                     spans.push(Span::raw(" "));
                 }
                 let used = f64::from(cpu.usage()) / 100.0;
-                let bg = widgets::heat_color(theme, used);
+                let bg = widgets::heat_color(look, used);
                 spans.push(Span::styled(
                     format!("{:>3.0}%", used * 100.0),
                     Style::new()
@@ -223,10 +224,14 @@ impl Panel for CpuPanel {
         "CPU"
     }
 
+    fn card(&self) -> Option<Card> {
+        Some(Card::Cpu)
+    }
+
     fn size(&self, available: Rect) -> Size {
         let width = available.width.saturating_sub(CARD_CHROME);
         Size {
-            height: card_height(self.lines(&THEMES[0], width).len()),
+            height: card_height(self.lines(Look::for_measuring(), width).len()),
             wide: true,
         }
     }
@@ -242,7 +247,7 @@ impl Panel for CpuPanel {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
-        frame.render_widget(Paragraph::new(self.lines(ctx.theme, area.width)), area);
+        frame.render_widget(Paragraph::new(self.lines(ctx.look(), area.width)), area);
     }
 }
 
@@ -271,7 +276,8 @@ impl GpuPanel {
     }
 
     /// The panel's text at `width` columns.
-    fn lines(&self, theme: &Theme, width: u16) -> Vec<Line<'static>> {
+    fn lines(&self, look: Look, width: u16) -> Vec<Line<'static>> {
+        let theme = look.theme;
         if self.gpus.is_empty() {
             return vec![muted(theme, "No GPU found")];
         }
@@ -294,7 +300,7 @@ impl GpuPanel {
             let mut spans = vec![Span::styled(
                 widgets::truncate(&title, usize::from(width)),
                 Style::new()
-                    .fg(color(theme.fg))
+                    .fg(color(look.card))
                     .add_modifier(Modifier::BOLD),
             )];
             if let Some(maker) = name.and_then(|n| n.maker.clone()) {
@@ -324,10 +330,10 @@ impl GpuPanel {
                 items.push(vec![temperature(theme, c, None)]);
             }
             if let Some(w) = live.watts {
-                items.push(vec![colored(format!("{w:.0} W"), theme.muted)]);
+                items.push(vec![colored(format!("{w:.0} W"), theme.fg)]);
             }
             if let Some(mhz) = live.mhz {
-                items.push(vec![colored(format!("{mhz} MHz"), theme.muted)]);
+                items.push(vec![colored(format!("{mhz} MHz"), theme.fg)]);
             }
             lines.extend(widgets::flow(
                 Vec::new(),
@@ -341,14 +347,7 @@ impl GpuPanel {
                 continue;
             }
             if let Some(busy) = live.busy {
-                lines.push(widgets::gauge(
-                    theme,
-                    columns,
-                    "Load",
-                    Some(busy),
-                    "",
-                    width,
-                ));
+                lines.push(widgets::gauge(look, columns, "Load", Some(busy), "", width));
             }
             if let Some((used, total)) = live.vram.filter(|(_, t)| *t > 0) {
                 let detail = format!(
@@ -358,7 +357,7 @@ impl GpuPanel {
                 );
                 let ratio = used as f64 / total as f64;
                 lines.push(widgets::gauge(
-                    theme,
+                    look,
                     columns,
                     "VRAM",
                     Some(ratio),
@@ -385,9 +384,16 @@ impl Panel for GpuPanel {
         "GPUs"
     }
 
+    fn card(&self) -> Option<Card> {
+        Some(Card::Gpus)
+    }
+
     fn size(&self, available: Rect) -> Size {
         Size {
-            height: card_height(self.lines(&THEMES[0], card_width(available)).len()),
+            height: card_height(
+                self.lines(Look::for_measuring(), card_width(available))
+                    .len(),
+            ),
             wide: false,
         }
     }
@@ -405,7 +411,7 @@ impl Panel for GpuPanel {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
-        frame.render_widget(Paragraph::new(self.lines(ctx.theme, area.width)), area);
+        frame.render_widget(Paragraph::new(self.lines(ctx.look(), area.width)), area);
     }
 }
 
@@ -448,7 +454,8 @@ impl MemoryPanel {
     }
 
     /// The panel's text at `width` columns.
-    fn lines(&self, theme: &Theme, screenshot: bool, width: u16) -> Vec<Line<'static>> {
+    fn lines(&self, look: Look, screenshot: bool, width: u16) -> Vec<Line<'static>> {
+        let theme = look.theme;
         let columns = GaugeColumns {
             label: 4,
             detail: 21,
@@ -464,7 +471,7 @@ impl MemoryPanel {
                 );
                 let ratio = used as f64 / u.total as f64;
                 lines.push(widgets::gauge(
-                    theme,
+                    look,
                     columns,
                     "RAM",
                     Some(ratio),
@@ -480,7 +487,7 @@ impl MemoryPanel {
                     );
                     let ratio = used as f64 / u.swap_total as f64;
                     lines.push(widgets::gauge(
-                        theme,
+                        look,
                         columns,
                         "Swap",
                         Some(ratio),
@@ -489,7 +496,7 @@ impl MemoryPanel {
                     ));
                 }
             }
-            _ => lines.push(widgets::gauge(theme, columns, "RAM", None, "", width)),
+            _ => lines.push(widgets::gauge(look, columns, "RAM", None, "", width)),
         }
         lines.push(Line::default());
 
@@ -506,13 +513,22 @@ impl MemoryPanel {
                 }
                 lines.push(Line::styled(summary, Style::new().fg(color(theme.fg))));
                 for m in installed {
-                    let mut text =
-                        format!("{:<8} {}", m.locator, m.size.clone().unwrap_or_default());
+                    // Slot name in the card colour, size bright, maker and part muted.
+                    let mut maker = String::new();
                     for part in [&m.maker, &m.part].into_iter().flatten() {
-                        text.push(' ');
-                        text.push_str(part);
+                        maker.push(' ');
+                        maker.push_str(part);
                     }
-                    let mut spans = vec![colored(text, theme.muted)];
+                    let mut spans = vec![
+                        Span::styled(
+                            format!("{:<8} ", m.locator),
+                            Style::new()
+                                .fg(color(look.card))
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        colored(m.size.clone().unwrap_or_default(), theme.fg),
+                        colored(maker, theme.muted),
+                    ];
                     if let Some(serial) = &m.serial {
                         let shown = privacy::shown(serial, Private::Serial, screenshot);
                         spans.push(colored(format!(" · S/N {shown}"), theme.muted));
@@ -537,7 +553,7 @@ impl MemoryPanel {
                 for cmd in commands {
                     lines.push(Line::styled(
                         format!("  {cmd}"),
-                        Style::new().fg(color(theme.accent)),
+                        Style::new().fg(color(look.card)),
                     ));
                 }
                 lines.push(muted(theme, "then press r."));
@@ -569,9 +585,16 @@ impl Panel for MemoryPanel {
         "Memory"
     }
 
+    fn card(&self) -> Option<Card> {
+        Some(Card::Memory)
+    }
+
     fn size(&self, available: Rect) -> Size {
         Size {
-            height: card_height(self.lines(&THEMES[0], false, card_width(available)).len()),
+            height: card_height(
+                self.lines(Look::for_measuring(), false, card_width(available))
+                    .len(),
+            ),
             wide: false,
         }
     }
@@ -587,7 +610,7 @@ impl Panel for MemoryPanel {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
-        let lines = self.lines(ctx.theme, ctx.screenshot, area.width);
+        let lines = self.lines(ctx.look(), ctx.screenshot, area.width);
         frame.render_widget(Paragraph::new(lines), area);
     }
 }
@@ -648,7 +671,8 @@ impl DrivesPanel {
     }
 
     /// The panel's text at `width` columns.
-    fn lines(&self, theme: &Theme, screenshot: bool, width: u16) -> Vec<Line<'static>> {
+    fn lines(&self, look: Look, screenshot: bool, width: u16) -> Vec<Line<'static>> {
+        let theme = look.theme;
         let mut lines = Vec::new();
 
         // Disks: name, model, size, type, then health or a "removable" tag.
@@ -666,24 +690,31 @@ impl DrivesPanel {
                 Span::styled(
                     format!("{:<name_width$}  ", d.name),
                     Style::new()
-                        .fg(color(theme.accent))
+                        .fg(color(look.card))
                         .add_modifier(Modifier::BOLD),
                 ),
+                // Model bright, size bold, type muted.
                 colored(
                     format!(
-                        "{:<model_width$}  {:>9}  {:<7} ",
+                        "{:<model_width$}  ",
                         widgets::truncate(
                             d.model.as_deref().unwrap_or("unknown model"),
                             model_width
-                        ),
-                        facts::format_bytes(d.size),
-                        d.kind
+                        )
                     ),
                     theme.fg,
                 ),
+                Span::styled(
+                    format!("{:>9}  ", facts::format_bytes(d.size)),
+                    Style::new()
+                        .fg(color(theme.fg))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                colored(format!("{:<7} ", d.kind), theme.muted),
             ];
             if d.removable {
-                spans.push(colored("removable", theme.warn));
+                // A label, not a warning: in the card colour, never the status yellow.
+                spans.push(colored("removable", look.card));
             } else {
                 spans.extend(self.health_spans(theme, health.as_ref(), d));
             }
@@ -707,13 +738,13 @@ impl DrivesPanel {
         let one_line = widgets::gauge_fits_detail(columns, width);
         for (label, ratio, detail) in &rows {
             if one_line || ratio.is_none() {
-                lines.push(widgets::gauge(theme, columns, label, *ratio, detail, width));
+                lines.push(widgets::gauge(look, columns, label, *ratio, detail, width));
             } else {
                 let bar_only = GaugeColumns {
                     detail: 0,
                     ..columns
                 };
-                lines.push(widgets::gauge(theme, bar_only, label, *ratio, "", width));
+                lines.push(widgets::gauge(look, bar_only, label, *ratio, "", width));
                 let indent = " ".repeat(columns.label + 1);
                 lines.push(muted(theme, format!("{indent}{detail}")));
             }
@@ -804,10 +835,14 @@ impl Panel for DrivesPanel {
         "Drives"
     }
 
+    fn card(&self) -> Option<Card> {
+        Some(Card::Drives)
+    }
+
     fn size(&self, available: Rect) -> Size {
         let width = available.width.saturating_sub(CARD_CHROME);
         Size {
-            height: card_height(self.lines(&THEMES[0], false, width).len()),
+            height: card_height(self.lines(Look::for_measuring(), false, width).len()),
             wide: true,
         }
     }
@@ -838,7 +873,7 @@ impl Panel for DrivesPanel {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
-        let lines = self.lines(ctx.theme, ctx.screenshot, area.width);
+        let lines = self.lines(ctx.look(), ctx.screenshot, area.width);
         frame.render_widget(Paragraph::new(lines), area);
     }
 }
@@ -907,7 +942,8 @@ impl NetworkPanel {
 
     /// The panel's text at `width` columns. Each interface's facts, addresses and MAC wrap
     /// onto lines indented under its name when the card is narrow.
-    fn lines(&self, theme: &Theme, screenshot: bool, width: u16) -> Vec<Line<'static>> {
+    fn lines(&self, look: Look, screenshot: bool, width: u16) -> Vec<Line<'static>> {
+        let theme = look.theme;
         let width = usize::from(width);
         let mut lines = Vec::new();
         let name_width = self
@@ -926,7 +962,7 @@ impl NetworkPanel {
             let name = Span::styled(
                 format!("{:<name_width$}  ", i.name),
                 Style::new()
-                    .fg(color(theme.accent))
+                    .fg(color(look.card))
                     .add_modifier(Modifier::BOLD),
             );
             if !i.up {
@@ -1014,9 +1050,16 @@ impl Panel for NetworkPanel {
         "Network"
     }
 
+    fn card(&self) -> Option<Card> {
+        Some(Card::Network)
+    }
+
     fn size(&self, available: Rect) -> Size {
         Size {
-            height: card_height(self.lines(&THEMES[0], false, card_width(available)).len()),
+            height: card_height(
+                self.lines(Look::for_measuring(), false, card_width(available))
+                    .len(),
+            ),
             wide: false,
         }
     }
@@ -1034,7 +1077,7 @@ impl Panel for NetworkPanel {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
-        let lines = self.lines(ctx.theme, ctx.screenshot, area.width);
+        let lines = self.lines(ctx.look(), ctx.screenshot, area.width);
         frame.render_widget(Paragraph::new(lines), area);
     }
 }
@@ -1057,7 +1100,8 @@ impl SensorsPanel {
 
     /// The panel's text at `width` columns. Each chip's readings follow its name; when they
     /// don't fit on one line they wrap onto indented lines below, never off the card.
-    fn lines(&self, theme: &Theme, width: u16) -> Vec<Line<'static>> {
+    fn lines(&self, look: Look, width: u16) -> Vec<Line<'static>> {
+        let theme = look.theme;
         if self.chips.is_empty() {
             return vec![muted(theme, "No sensors found")];
         }
@@ -1099,7 +1143,7 @@ impl SensorsPanel {
                     widgets::truncate(&chip.name, name_width)
                 ),
                 Style::new()
-                    .fg(color(theme.accent))
+                    .fg(color(look.card))
                     .add_modifier(Modifier::BOLD),
             )];
             lines.extend(widgets::flow(lead, items, Span::raw("  "), indent, width));
@@ -1119,9 +1163,16 @@ impl Panel for SensorsPanel {
         "Temperatures"
     }
 
+    fn card(&self) -> Option<Card> {
+        Some(Card::Temperatures)
+    }
+
     fn size(&self, available: Rect) -> Size {
         Size {
-            height: card_height(self.lines(&THEMES[0], card_width(available)).len()),
+            height: card_height(
+                self.lines(Look::for_measuring(), card_width(available))
+                    .len(),
+            ),
             wide: false,
         }
     }
@@ -1135,7 +1186,7 @@ impl Panel for SensorsPanel {
     }
 
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
-        frame.render_widget(Paragraph::new(self.lines(ctx.theme, area.width)), area);
+        frame.render_widget(Paragraph::new(self.lines(ctx.look(), area.width)), area);
     }
 }
 
@@ -1186,7 +1237,7 @@ mod tests {
             asleep: false,
         };
         let panel = SensorsPanel { chips: vec![chip] };
-        let lines = panel.lines(&THEMES[0], 40);
+        let lines = panel.lines(Look::for_measuring(), 40);
         assert!(lines.len() > 1);
         for line in &lines {
             assert!(line.width() <= 40, "{line:?}");
@@ -1251,7 +1302,7 @@ mod tests {
     fn memory_panel_shows_the_command_when_the_cache_is_missing() {
         let panel = MemoryPanel::new();
         let text: String = panel
-            .lines(&THEMES[0], false, 80)
+            .lines(Look::for_measuring(), false, 80)
             .iter()
             .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
             .collect();
@@ -1261,7 +1312,7 @@ mod tests {
     #[test]
     fn a_narrow_memory_card_splits_the_command_with_a_continuation() {
         let lines: Vec<String> = MemoryPanel::new()
-            .lines(&THEMES[0], false, 40)
+            .lines(Look::for_measuring(), false, 40)
             .iter()
             .map(|l| l.to_string())
             .collect();
@@ -1289,7 +1340,7 @@ mod tests {
         ));
         let text = |screenshot| -> String {
             panel
-                .lines(&THEMES[0], screenshot, 80)
+                .lines(Look::for_measuring(), screenshot, 80)
                 .iter()
                 .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
                 .collect()

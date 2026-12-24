@@ -20,7 +20,8 @@ use crate::logo::{self, Art, Logo};
 use crate::mounts::{self, Kind, Mount, SpaceState};
 use crate::os::OsRelease;
 use crate::panel::{Ctx, Panel, Size};
-use crate::widgets::{self, GaugeColumns};
+use crate::theme::Card;
+use crate::widgets::{self, GaugeColumns, Look};
 
 // ---------------------------------------------------------------------------------------
 // System: the distro logo beside OS, kernel, desktop, uptime, OS age and CPU.
@@ -124,6 +125,11 @@ impl Panel for SystemPanel {
         "System"
     }
 
+    /// The System card shares the Network colour (they never share a view).
+    fn card(&self) -> Option<Card> {
+        Some(Card::Network)
+    }
+
     /// Full width. As tall as the large logo when the window has room for it and the Usage
     /// card, else as tall as the small logo, else just the facts.
     fn size(&self, available: Rect) -> Size {
@@ -185,7 +191,7 @@ impl Panel for SystemPanel {
         let lines: Vec<_> = FACT_LABELS
             .iter()
             .zip(values.iter())
-            .map(|(label, value)| widgets::fact(theme, label, label_width, value.as_deref()))
+            .map(|(label, value)| widgets::fact(ctx.look(), label, label_width, value.as_deref()))
             .collect();
         let rows = lines.len() as u16;
         let top = facts_area.y + facts_area.height.saturating_sub(rows) / 2;
@@ -279,6 +285,11 @@ impl Panel for UsagePanel {
         "Usage"
     }
 
+    /// The card's border is the CPU colour; its rows use CPU, Memory and Drives colours.
+    fn card(&self) -> Option<Card> {
+        Some(Card::Cpu)
+    }
+
     /// Full width; one row each for CPU and RAM, a blank row, then one per disk.
     fn size(&self, _available: Rect) -> Size {
         let disks = self.disks.len().max(1) as u16;
@@ -362,13 +373,26 @@ impl Panel for UsagePanel {
             MAX_LABEL,
         );
 
+        // Each row takes the colour of its Hardware card (CPU, Memory, Drives), so the two
+        // views match.
+        let look = |row: usize| Look {
+            theme,
+            card: theme.card(match row {
+                0 => Card::Cpu,
+                1 => Card::Memory,
+                _ => Card::Drives,
+            }),
+        };
         let mut lines: Vec<Line> = rows
             .iter()
-            .map(|(label, ratio, detail)| widgets::gauge(theme, columns, label, *ratio, detail, w))
+            .enumerate()
+            .map(|(i, (label, ratio, detail))| {
+                widgets::gauge(look(i), columns, label, *ratio, detail, w)
+            })
             .collect();
         // Until the second CPU reading, say so instead of showing a misleading 0 %.
         if measuring && self.system.is_some() {
-            lines[0] = widgets::fact(theme, "CPU", columns.label - 1, Some("measuring…"));
+            lines[0] = widgets::fact(look(0), "CPU", columns.label - 1, Some("measuring…"));
         }
         // A blank line between the CPU/RAM pair and the disks.
         lines.insert(2, Line::default());

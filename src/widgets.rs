@@ -1,9 +1,35 @@
 //! Small drawing helpers shared by panels: colour-coded gauges and label/value rows.
+//!
+//! **Colour rules.** Each card has its own colour ([`Look::card`]): its labels, device
+//! names and the start of its bar gradients use it, so every card is recognisable at a
+//! glance. Green, yellow and red (the theme's `ok`, `warn` and `danger`) only ever mean
+//! health or load: a bar's gradient runs from the card colour into the load colour at its
+//! tip, and the percentage is printed in the load colour.
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::theme::{Rgb, Theme, color};
+use crate::theme::{Rgb, THEMES, Theme, color};
+
+/// What a card is painted with: the theme, and the card's own colour from it.
+#[derive(Debug, Clone, Copy)]
+pub struct Look<'a> {
+    /// The current theme.
+    pub theme: &'a Theme,
+    /// This card's colour (see [`crate::theme::Card`]).
+    pub card: Rgb,
+}
+
+impl Look<'static> {
+    /// A stand-in look for measuring (a panel working out its height): colours don't
+    /// change sizes, so any theme will do.
+    pub fn for_measuring() -> Look<'static> {
+        Look {
+            theme: &THEMES[0],
+            card: THEMES[0].cards[0],
+        }
+    }
+}
 
 /// The colour for a fill level from 0.0 to 1.0: `ok` below 60 %, `warn` below 85 %, and
 /// `danger` from there up, so a nearly full disk or busy CPU stands out in every theme.
@@ -17,16 +43,26 @@ pub fn level_color(theme: &Theme, ratio: f64) -> Rgb {
     }
 }
 
-/// A heatmap colour for a load from 0.0 to 1.0: from the faint `selection` colour (idle)
-/// through `ok` (half busy) and `warn` to `danger` (flat out), so busy cores stand out.
-pub fn heat_color(theme: &Theme, load: f64) -> Rgb {
+/// The start of the heat scale: the card colour, darkened partway toward the background.
+fn heat_idle(look: Look) -> Rgb {
+    look.card.lerp(look.theme.bg, 0.55)
+}
+
+/// A heatmap colour for a load from 0.0 to 1.0. Idle and light load stay in the card's own
+/// colour (a dim tint brightening to the full colour at 25 %), so a quiet CPU still reads
+/// as the CPU card's colour; from there it runs through `ok` (55 %) and `warn` to `danger`
+/// (flat out), so busy cores stand out in the status colours.
+pub fn heat_color(look: Look, load: f64) -> Rgb {
+    let theme = look.theme;
     let load = load.clamp(0.0, 1.0) as f32;
-    if load < 0.5 {
-        theme.selection.lerp(theme.ok, load / 0.5)
-    } else if load < 0.8 {
-        theme.ok.lerp(theme.warn, (load - 0.5) / 0.3)
+    if load < 0.25 {
+        heat_idle(look).lerp(look.card, load / 0.25)
+    } else if load < 0.55 {
+        look.card.lerp(theme.ok, (load - 0.25) / 0.30)
+    } else if load < 0.80 {
+        theme.ok.lerp(theme.warn, (load - 0.55) / 0.25)
     } else {
-        theme.warn.lerp(theme.danger, (load - 0.8) / 0.2)
+        theme.warn.lerp(theme.danger, (load - 0.80) / 0.20)
     }
 }
 
@@ -96,7 +132,7 @@ pub fn gauge_fits_detail(columns: GaugeColumns, width: u16) -> bool {
 /// `detail` is right-aligned after the percentage. When the row is too narrow, the detail
 /// column is dropped first. Rows built with the same `columns` line up exactly.
 pub fn gauge(
-    theme: &Theme,
+    look: Look,
     columns: GaugeColumns,
     label: &str,
     ratio: Option<f64>,
@@ -106,12 +142,13 @@ pub fn gauge(
     // A row whose detail is empty still keeps the detail column (as blank space) when the
     // group has one, so its bar lines up with its neighbours'.
     let show_detail = columns.detail > 0 && gauge_fits_detail(columns, width);
+    let theme = look.theme;
     let width = usize::from(width);
     let label_width = columns.label;
     let label = Span::styled(
         format!("{:<label_width$} ", truncate(label, label_width)),
         Style::new()
-            .fg(color(theme.accent))
+            .fg(color(look.card))
             .add_modifier(Modifier::BOLD),
     );
     let Some(ratio) = ratio else {
@@ -142,21 +179,33 @@ pub fn gauge(
         full_bar
     };
 
-    // The filled part in the level colour, the rest as a faint track.
+    // The filled part is a gradient from the card colour into the load colour at its tip,
+    // one cell at a time; the rest is a faint track in the card colour.
     let filled = ((ratio * bar_width as f64).round() as usize).min(bar_width);
-    let level = color(level_color(theme, ratio));
-    let mut spans = vec![
-        label,
-        Span::styled("█".repeat(filled), Style::new().fg(level)),
+    let level_rgb = level_color(theme, ratio);
+    let level = color(level_rgb);
+    let mut spans = vec![label];
+    for i in 0..filled {
+        let t = if filled <= 1 {
+            1.0
+        } else {
+            i as f32 / (filled - 1) as f32
+        };
+        spans.push(Span::styled(
+            "█",
+            Style::new().fg(color(look.card.lerp(level_rgb, t))),
+        ));
+    }
+    spans.extend([
         Span::styled(
             "░".repeat(bar_width - filled),
-            Style::new().fg(color(theme.border)),
+            Style::new().fg(color(look.card.lerp(theme.bg, 0.45))),
         ),
         Span::styled(
             format!(" {:>3.0}%", ratio * 100.0),
             Style::new().fg(level).add_modifier(Modifier::BOLD),
         ),
-    ];
+    ]);
     if show_detail {
         spans.push(Span::styled(
             format!("  {detail:>detail_width$}"),
@@ -166,13 +215,14 @@ pub fn gauge(
     Line::from(spans)
 }
 
-/// A "label  value" row: the label bold in the accent colour, padded to `label_width`, then
+/// A "label  value" row: the label bold in the card's colour, padded to `label_width`, then
 /// the value in normal text. A missing value reads "not available" in muted text.
-pub fn fact(theme: &Theme, label: &str, label_width: usize, value: Option<&str>) -> Line<'static> {
+pub fn fact(look: Look, label: &str, label_width: usize, value: Option<&str>) -> Line<'static> {
+    let theme = look.theme;
     let label = Span::styled(
         format!("{label:<label_width$}  "),
         Style::new()
-            .fg(color(theme.accent))
+            .fg(color(look.card))
             .add_modifier(Modifier::BOLD),
     );
     let value = match value {
@@ -246,6 +296,14 @@ mod tests {
     use super::*;
     use crate::theme::THEMES;
 
+    /// A look with the theme's first card colour.
+    fn look(t: &Theme) -> Look<'_> {
+        Look {
+            theme: t,
+            card: t.cards[0],
+        }
+    }
+
     /// The plain text of a line.
     fn text(line: &Line) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
@@ -267,7 +325,7 @@ mod tests {
         for width in [20u16, 40, 80] {
             let detail = "13.5 / 123.5 GiB";
             let cols = GaugeColumns::fit([("RAM", detail)], 16);
-            let line = gauge(t, cols, "RAM", Some(0.5), detail, width);
+            let line = gauge(look(t), cols, "RAM", Some(0.5), detail, width);
             let s = text(&line);
             assert_eq!(s.chars().count(), usize::from(width), "{width}: {s:?}");
             assert!(s.contains(" 50%"));
@@ -278,9 +336,9 @@ mod tests {
     fn narrow_gauges_drop_the_detail_first() {
         let t = &THEMES[0];
         let cols = GaugeColumns::fit([("CPU", "32 threads")], 16);
-        let wide = text(&gauge(t, cols, "CPU", Some(0.25), "32 threads", 60));
+        let wide = text(&gauge(look(t), cols, "CPU", Some(0.25), "32 threads", 60));
         assert!(wide.contains("32 threads"));
-        let narrow = text(&gauge(t, cols, "CPU", Some(0.25), "32 threads", 24));
+        let narrow = text(&gauge(look(t), cols, "CPU", Some(0.25), "32 threads", 24));
         assert!(!narrow.contains("threads"));
         assert!(narrow.contains("25%"));
     }
@@ -301,7 +359,7 @@ mod tests {
         let percent_at: Vec<usize> = rows
             .iter()
             .map(|(l, d)| {
-                text(&gauge(t, cols, l, Some(0.3), d, 70))
+                text(&gauge(look(t), cols, l, Some(0.3), d, 70))
                     .find('%')
                     .unwrap()
             })
@@ -313,23 +371,39 @@ mod tests {
     fn missing_values_say_not_available() {
         let t = &THEMES[0];
         let cols = GaugeColumns::fit([("CPU", "")], 16);
-        assert!(text(&gauge(t, cols, "CPU", None, "", 40)).contains("not available"));
-        assert!(text(&fact(t, "Desktop", 7, None)).contains("not available"));
+        assert!(text(&gauge(look(t), cols, "CPU", None, "", 40)).contains("not available"));
+        assert!(text(&fact(look(t), "Desktop", 7, None)).contains("not available"));
     }
 
     #[test]
-    fn heat_runs_from_idle_to_flat_out() {
+    fn heat_runs_from_the_card_colour_to_the_load_colours() {
         let t = &THEMES[0];
-        assert_eq!(heat_color(t, 0.0), t.selection);
-        assert_eq!(heat_color(t, 0.5), t.ok);
-        assert_eq!(heat_color(t, 1.0), t.danger);
+        let l = look(t);
+        assert_eq!(heat_color(l, 0.0), t.cards[0].lerp(t.bg, 0.55));
+        assert_eq!(heat_color(l, 0.25), t.cards[0]);
+        assert_eq!(heat_color(l, 0.55), t.ok);
+        assert_eq!(heat_color(l, 1.0), t.danger);
+    }
+
+    #[test]
+    fn bars_run_from_the_card_colour_to_the_load_colour() {
+        let t = &THEMES[0];
+        let cols = GaugeColumns::fit([("RAM", "")], 8);
+        let line = gauge(look(t), cols, "RAM", Some(0.95), "", 30);
+        // Spans: label, then one per filled cell, track, percentage.
+        let first = line.spans[1].style.fg;
+        let last_cell = line.spans[line.spans.len() - 3].style.fg;
+        assert_eq!(first, Some(color(t.cards[0])));
+        assert_eq!(last_cell, Some(color(t.danger)));
+        // The percentage carries the load colour.
+        assert_eq!(line.spans.last().unwrap().style.fg, Some(color(t.danger)));
     }
 
     #[test]
     fn readable_text_on_every_heat_colour() {
         for t in THEMES {
             for load in [0.0, 0.3, 0.6, 0.9, 1.0] {
-                let bg = heat_color(t, load);
+                let bg = heat_color(look(t), load);
                 assert!(
                     crate::theme::contrast(readable_on(t, bg), bg) >= 3.0,
                     "{} at {load}",
