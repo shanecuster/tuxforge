@@ -252,6 +252,30 @@ fn source_card(source: Source) -> Card {
     }
 }
 
+/// What the Status card calls each source.
+fn source_label(source: Source) -> &'static str {
+    match source {
+        Source::Repo => "repo",
+        Source::Aur => "AUR",
+        Source::Flatpak => "Flatpak",
+        Source::Firmware => "firmware",
+    }
+}
+
+/// "Can't confirm: repo and AUR checks failed", naming every source in `failed` (not empty).
+fn cannot_confirm(failed: &[&str]) -> String {
+    match failed {
+        [one] => format!("Can't confirm: {one} check failed"),
+        [rest @ .., last] => {
+            format!(
+                "Can't confirm: {} and {last} checks failed",
+                rest.join(", ")
+            )
+        }
+        [] => "Can't confirm".into(),
+    }
+}
+
 /// Bold text in `rgb`.
 fn bold(rgb: Rgb, text: impl Into<String>) -> Span<'static> {
     Span::styled(
@@ -282,7 +306,6 @@ impl StatusPanel {
         let theme = look.theme;
         let checks = Source::ALL.map(|s| self.checker.current(s));
         let any_running = Source::ALL.iter().any(|&s| self.checker.running(s));
-        let mut lines = Vec::new();
 
         // Line 1: the total, then each source's count in its card's colour.
         let counts: Vec<Option<usize>> = checks
@@ -294,12 +317,23 @@ impl StatusPanel {
             .collect();
         let total: usize = counts.iter().flatten().sum();
         let mut first = Vec::new();
-        // "Up to date" only once every source that can answer has answered.
+        let failed: Vec<&str> = Source::ALL
+            .iter()
+            .filter(|s| {
+                let check = checks[s.index()].as_ref();
+                check.is_some_and(|c| matches!(c.outcome, Outcome::Failed(_)))
+            })
+            .map(|&s| source_label(s))
+            .collect();
+        // "Up to date" only once every source that can answer has answered, and none failed.
         let unanswered = Source::ALL
             .iter()
             .any(|&s| checks[s.index()].is_none() && self.checker.running(s));
         if total == 0 && unanswered {
             first.push(word(theme, "Checking for updates…"));
+        } else if total == 0 && !failed.is_empty() {
+            // A failed check could be hiding updates, so say which one.
+            first.push(bold(theme.warn, cannot_confirm(&failed)));
         } else if total == 0 {
             // Up to date is good health, so it's in the status green.
             first.push(bold(theme.ok, "Up to date"));
@@ -314,37 +348,36 @@ impl StatusPanel {
                 },
             ));
         }
-        for (i, source) in Source::ALL.iter().enumerate() {
-            let rgb = theme.card(source_card(*source));
-            first.push(word(theme, " · "));
-            let label = match source {
-                Source::Repo => "repo",
-                Source::Aur => "AUR",
-                Source::Flatpak => "Flatpak",
-                Source::Firmware => "firmware",
-            };
+        let mut groups = vec![first];
+        for (i, &source) in Source::ALL.iter().enumerate() {
+            let rgb = theme.card(source_card(source));
+            let label = source_label(source);
             match counts[i] {
-                Some(n) => {
-                    first.push(bold(rgb, n.to_string()));
-                    first.push(Span::styled(
-                        format!(" {label}"),
-                        Style::new().fg(color(rgb)),
-                    ));
-                }
+                Some(n) => groups.push(vec![
+                    bold(rgb, n.to_string()),
+                    Span::styled(format!(" {label}"), Style::new().fg(color(rgb))),
+                ]),
                 None => {
                     let state = match checks[i].as_ref().map(|c| &c.outcome) {
                         Some(Outcome::Failed(_)) => "failed",
                         Some(Outcome::Unavailable(_)) => "n/a",
                         _ => "…",
                     };
-                    first.push(Span::styled(
+                    groups.push(vec![Span::styled(
                         format!("{label} {state}"),
                         Style::new().fg(color(rgb)),
-                    ));
+                    )]);
                 }
             }
         }
-        lines.push(Line::from(first));
+        // Naming failed checks can make this too long for one line, so it wraps.
+        let mut lines = flow(
+            Vec::new(),
+            groups,
+            word(theme, " · "),
+            0,
+            usize::from(width),
+        );
 
         // Line 2: when, from the oldest answer, and whether checks are running.
         let oldest = checks.iter().flatten().map(|c| c.checked_at).min();
@@ -760,6 +793,40 @@ mod tests {
         );
         assert!(t.contains("Checked 1 min ago"), "{t}");
         assert!(t.contains("never installs"), "{t}");
+    }
+
+    #[test]
+    fn a_failed_check_is_never_up_to_date() {
+        // Every mix of failed checks, with nothing pending from the rest.
+        for mask in 0..16usize {
+            let cached = Source::ALL.map(|s| {
+                Some(Check {
+                    checked_at: updates::now() - 60,
+                    outcome: if mask & (1 << s.index()) != 0 {
+                        Outcome::Failed("no network".into())
+                    } else {
+                        Outcome::Updates(Vec::new())
+                    },
+                })
+            });
+            let panel = StatusPanel::new(Checker::with(cached, true));
+            // 76 columns is about what the card has in an 80-column window.
+            let lines = panel.lines(Look::for_measuring(), 76);
+            assert!(lines.iter().all(|l| l.width() <= 76), "{}", text(&lines));
+            let t = text(&lines);
+            assert_eq!(t.contains("Up to date"), mask == 0, "{t}");
+            assert_eq!(t.contains("Can't confirm"), mask != 0, "{t}");
+            // The headline names exactly the failed checks.
+            let headline = t.split(" · ").next().unwrap_or("");
+            for s in Source::ALL {
+                let failed = mask & (1 << s.index()) != 0;
+                assert_eq!(headline.contains(source_label(s)), failed, "{t}");
+            }
+        }
+        assert_eq!(
+            cannot_confirm(&["repo", "AUR", "Flatpak"]),
+            "Can't confirm: repo, AUR and Flatpak checks failed"
+        );
     }
 
     #[test]
