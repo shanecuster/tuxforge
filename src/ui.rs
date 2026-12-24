@@ -145,7 +145,11 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, with_name: bool) {
 /// number of card rows there are.
 fn grid(app: &mut App, area: Rect) -> panel::Grid {
     // Lay out once to learn the row count, keep the scroll inside it, then lay out for real.
-    let sizes: Vec<panel::Size> = app.panels().iter().map(|p| p.size(area)).collect();
+    let sizes: Vec<panel::Size> = app
+        .panels()
+        .iter()
+        .map(|p| p.size(area, &app.search))
+        .collect();
     let rows = panel::layout(&sizes, area, 0).rows;
     app.clamp_scroll(rows);
     panel::layout(&sizes, area, app.scroll())
@@ -428,6 +432,43 @@ mod tests {
                 title_background(&overview, "Usage"),
                 Some(color(theme.card(Card::Cpu)))
             );
+        }
+    }
+
+    #[test]
+    fn software_cards_have_their_own_colours_in_every_theme() {
+        use crate::theme::Card;
+        let software = [
+            ("Repo packages", Card::Repo),
+            ("AUR and foreign", Card::Foreign),
+            ("Flatpaks", Card::Flatpak),
+            ("AppImages", Card::AppImage),
+        ];
+        for theme in THEMES {
+            let buffer = render_buffer(View::Software, theme);
+            let mut seen = Vec::new();
+            for (title, card) in software {
+                let bg = title_background(&buffer, title);
+                assert_eq!(bg, Some(color(theme.card(card))), "{}: {title}", theme.name);
+                // No two cards on the view share a colour.
+                assert!(!seen.contains(&bg), "{}: {title}", theme.name);
+                seen.push(bg);
+            }
+            // Nothing on this view is about health or load, so no card uses a status colour.
+            // Only the cards are checked: the tabs and footer use the accent, which is
+            // green in some themes.
+            let width = usize::from(buffer.area.width);
+            let rows = usize::from(buffer.area.height);
+            let status = buffer.content()
+                [(banner::HEIGHT as usize + 1) * width..(rows - 2) * width]
+                .iter()
+                .filter(|c| {
+                    [theme.ok, theme.warn, theme.danger]
+                        .iter()
+                        .any(|rgb| c.fg == color(*rgb) || c.bg == color(*rgb))
+                })
+                .count();
+            assert_eq!(status, 0, "{}", theme.name);
         }
     }
 

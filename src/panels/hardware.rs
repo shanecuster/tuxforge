@@ -30,24 +30,10 @@ use crate::hw::network::{self, Interface};
 use crate::hw::sensors::{self, Chip};
 use crate::hw::{read, read_i64};
 use crate::mounts::{self, Kind, Mount, SpaceState};
-use crate::panel::{self, Ctx, Panel, Size};
+use crate::panel::{CARD_CHROME, Ctx, Panel, Size, card_height, card_width};
 use crate::privacy::{self, Private};
 use crate::theme::{Card, Theme, color};
 use crate::widgets::{self, GaugeColumns, Look};
-
-/// Columns lost to a card's border (2) and padding (2).
-const CARD_CHROME: u16 = 4;
-
-/// About how many columns a normal (half or third width) card's contents get in a view of
-/// `available` size: the estimated card width minus its border and padding.
-fn card_width(available: Rect) -> u16 {
-    panel::card_width_estimate(available.width).saturating_sub(CARD_CHROME)
-}
-
-/// The height of a card showing `lines` lines.
-fn card_height(lines: usize) -> u16 {
-    u16::try_from(lines).unwrap_or(u16::MAX).saturating_add(2)
-}
 
 /// A muted line of text.
 fn muted(theme: &Theme, text: impl Into<String>) -> Line<'static> {
@@ -228,7 +214,7 @@ impl Panel for CpuPanel {
         Some(Card::Cpu)
     }
 
-    fn size(&self, available: Rect) -> Size {
+    fn size(&self, available: Rect, _search: &str) -> Size {
         let width = available.width.saturating_sub(CARD_CHROME);
         Size {
             height: card_height(self.lines(Look::for_measuring(), width).len()),
@@ -388,7 +374,7 @@ impl Panel for GpuPanel {
         Some(Card::Gpus)
     }
 
-    fn size(&self, available: Rect) -> Size {
+    fn size(&self, available: Rect, _search: &str) -> Size {
         Size {
             height: card_height(
                 self.lines(Look::for_measuring(), card_width(available))
@@ -589,7 +575,7 @@ impl Panel for MemoryPanel {
         Some(Card::Memory)
     }
 
-    fn size(&self, available: Rect) -> Size {
+    fn size(&self, available: Rect, _search: &str) -> Size {
         Size {
             height: card_height(
                 self.lines(Look::for_measuring(), false, card_width(available))
@@ -839,7 +825,7 @@ impl Panel for DrivesPanel {
         Some(Card::Drives)
     }
 
-    fn size(&self, available: Rect) -> Size {
+    fn size(&self, available: Rect, _search: &str) -> Size {
         let width = available.width.saturating_sub(CARD_CHROME);
         Size {
             height: card_height(self.lines(Look::for_measuring(), false, width).len()),
@@ -1054,7 +1040,7 @@ impl Panel for NetworkPanel {
         Some(Card::Network)
     }
 
-    fn size(&self, available: Rect) -> Size {
+    fn size(&self, available: Rect, _search: &str) -> Size {
         Size {
             height: card_height(
                 self.lines(Look::for_measuring(), false, card_width(available))
@@ -1167,7 +1153,7 @@ impl Panel for SensorsPanel {
         Some(Card::Temperatures)
     }
 
-    fn size(&self, available: Rect) -> Size {
+    fn size(&self, available: Rect, _search: &str) -> Size {
         Size {
             height: card_height(
                 self.lines(Look::for_measuring(), card_width(available))
@@ -1291,7 +1277,7 @@ mod tests {
             p.refresh();
             p.tick();
             assert!(
-                p.size(Rect::new(0, 0, 120, 40)).height >= 3,
+                p.size(Rect::new(0, 0, 120, 40), "").height >= 3,
                 "{}",
                 p.title()
             );

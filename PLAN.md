@@ -27,6 +27,7 @@ Five views, switched the way zerohour switches between events and stats. Each vi
 - **Keys:** `o` Overview, `h` Hardware, `s` Software, `u` Updates, `i` Insights (`1`–`5` and `Tab` also work), `t` theme, `r` refresh, `/` search, `x` screenshot mode, `q` quit.
 - **Footer:** labels every key: `o overview · h hardware · s software · u updates · i insights`, then `t theme · r refresh · / search · x screenshot · q quit`. When it doesn't fit on one line it wraps, preferring a break between the view keys and the rest, and never cuts a label. “↓ more (j/k)” is part of the footer, in bold accent rather than a warning colour, and wraps with it, so it can’t cover a hint.
 - **Visuals:** braille history graphs, a per-core heatmap, color-coded gauges and cards that reflow on small terminals.
+- **Software view:** the Repo card shows counts, a bar of how packages split between repos, and the explicitly installed packages; the AUR and foreign, Flatpaks and AppImages cards list theirs. Lists read down in columns and stop at 12 rows with a “+ N more” line. A `/` search filters every card by name (Flatpaks by app ID too), highlights the match, and makes the Repo card search dependencies as well. Packages load once in the background, on first visit and on `r`.
 - **Screenshot mode:** hides IP and MAC addresses, serial numbers and the hostname.
 - **Logo:** matches the detected distro, with Tux as the fallback.
 - **Title:** a big “tuxforge” at the top, styled like zerohour’s: 3 rows of half-block letters with a gradient from the theme’s `accent` to `banner_end`, and a muted tagline (distro · date) under it. When the window is under 30 rows or 60 columns, it shrinks to a bold “tuxforge” at the start of the tab line.
@@ -45,9 +46,9 @@ The whole app runs as a normal user and never runs `sudo`. These sources were co
 | GPUs | `/sys` (`amdgpu`, `i915`/`xe`, `nouveau`/`nvidia`), `lspci` | NVIDIA cards listed with basic info; NVML skipped in v1 |
 | Drives and health | `/sys`, mounts, UDisks2 over D-Bus | UDisks2 gives NVMe temperature, power-on hours and warnings without root. USB drives (like the RP2040 macropad) are labeled removable. |
 | Mounts and free space | `/proc/self/mounts`, then `statvfs` in a background thread per mount | The list never touches the mounts. A space check still running after 2 s shows “not responding”, so a dead network share can’t freeze the screen. Removable and network mounts are listed and labelled on the Hardware view; the Overview shows local disks only. |
-| Repo and AUR packages | `pacman -Q`, `pacman -Qm` | `-Qm` also lists other non-repo installs |
-| Flatpaks | `flatpak list` |  |
-| AppImages | Scan of common folders and `.desktop` files | No central registry, so some may be missed |
+| Repo and AUR packages | pacman’s local database (`/var/lib/pacman/local/*/desc`), and `pacman -Sl` for each package’s repo | Read directly: faster than `pacman -Qi`, and it gives descriptions, sizes and explicit/dependency. A package in no synced repo is foreign, as with `pacman -Qm`, so this also lists other non-repo installs. |
+| Flatpaks | `flatpak list` | Apps listed; runtimes counted |
+| AppImages | `~/Applications`, `~/AppImages`, `~/.local/bin`, `~/bin`, `~/Downloads`, `~/Desktop`, `/opt`, and `Exec=` lines in `~/.local/share/applications` | A file counts by its `.AppImage` name or by the AppImage mark in its header. No central registry, so some may be missed. |
 | Package updates | `checkupdates`, `paru -Qua`, `flatpak remote-ls --updates` | `checkupdates` is in `pacman-contrib` |
 | Firmware | `fwupdmgr get-updates` | Only hardware its vendors support. Shows “not available” when `fwupd` is absent. |
 | Restic backups | `systemctl show` on the backup timers and services | Last run and result for each unit. Unit names set in `tuxforge.conf`, defaulting to `restic-backup` and `restic-backup-offsite`. |

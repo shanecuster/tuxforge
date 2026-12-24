@@ -222,10 +222,20 @@ impl App {
             }
             KeyCode::Backspace => {
                 self.search.pop();
+                self.scroll_to_top();
             }
-            KeyCode::Char(c) => self.search.push(c),
+            KeyCode::Char(c) => {
+                self.search.push(c);
+                self.scroll_to_top();
+            }
             _ => {}
         }
+    }
+
+    /// Scrolls the current view back to its first row, so a changed search shows its first
+    /// matches.
+    fn scroll_to_top(&mut self) {
+        self.scroll[self.view.index()] = 0;
     }
 
     /// Shows `view`, loading its panels the first time.

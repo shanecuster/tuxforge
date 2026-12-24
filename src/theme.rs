@@ -108,10 +108,31 @@ pub enum Card {
     Network,
     /// The Temperatures card.
     Temperatures,
+    /// The Software view's Repo packages card (shares the CPU slot).
+    Repo,
+    /// The Software view's AUR and foreign card (shares the GPUs slot).
+    Foreign,
+    /// The Software view's Flatpaks card (shares the Memory slot).
+    Flatpak,
+    /// The Software view's AppImages card (shares the Drives slot).
+    AppImage,
 }
 
 impl Card {
-    /// Every card, in the order of [`Theme::cards`].
+    /// Which of the six colour slots in [`Theme::cards`] the card uses. Cards on different
+    /// views share slots; cards on the same view never do.
+    pub const fn slot(self) -> usize {
+        match self {
+            Card::Cpu | Card::Repo => 0,
+            Card::Gpus | Card::Foreign => 1,
+            Card::Memory | Card::Flatpak => 2,
+            Card::Drives | Card::AppImage => 3,
+            Card::Network => 4,
+            Card::Temperatures => 5,
+        }
+    }
+
+    /// The six cards that own a colour slot, in the order of [`Theme::cards`].
     pub const ALL: [Card; 6] = [
         Card::Cpu,
         Card::Gpus,
@@ -392,7 +413,7 @@ pub const THEMES: &[Theme] = &[
 impl Theme {
     /// The colour of `card`.
     pub fn card(&self, card: Card) -> Rgb {
-        self.cards[card as usize]
+        self.cards[card.slot()]
     }
 
     /// The colour of the category at `index` (its place in the config order); `None` is the

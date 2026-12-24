@@ -132,7 +132,7 @@ impl Panel for SystemPanel {
 
     /// Full width. As tall as the large logo when the window has room for it and the Usage
     /// card, else as tall as the small logo, else just the facts.
-    fn size(&self, available: Rect) -> Size {
+    fn size(&self, available: Rect, _search: &str) -> Size {
         // Inside the border (2) and the padding (1 each side).
         let inner_width = available.width.saturating_sub(4);
         let facts = FACT_LABELS.len() as u16;
@@ -291,7 +291,7 @@ impl Panel for UsagePanel {
     }
 
     /// Full width; one row each for CPU and RAM, a blank row, then one per disk.
-    fn size(&self, _available: Rect) -> Size {
+    fn size(&self, _available: Rect, _search: &str) -> Size {
         let disks = self.disks.len().max(1) as u16;
         Size {
             height: 2 + 2 + 1 + disks,
@@ -453,8 +453,8 @@ mod tests {
     #[test]
     fn system_panel_uses_the_large_logo_only_with_room_for_usage() {
         let panel = SystemPanel::new();
-        let tall = panel.size(Rect::new(0, 0, 200, 60)).height;
-        let short = panel.size(Rect::new(0, 0, 200, 24)).height;
+        let tall = panel.size(Rect::new(0, 0, 200, 60), "").height;
+        let short = panel.size(Rect::new(0, 0, 200, 24), "").height;
         assert_eq!(tall, panel.large.height().max(6) + 2);
         assert!(short < tall);
     }

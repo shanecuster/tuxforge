@@ -67,9 +67,10 @@ pub trait Panel {
         None
     }
 
-    /// How much room the panel wants, given the `available` area for the whole view. Called on
-    /// every draw, so it may change with the data or the window size.
-    fn size(&self, _available: Rect) -> Size {
+    /// How much room the panel wants, given the `available` area for the whole view and the
+    /// `/` search text (panels with lists shrink to their matches). Called on every draw, so
+    /// it may change with the data, the search or the window size.
+    fn size(&self, _available: Rect, _search: &str) -> Size {
         Size::default()
     }
 
@@ -125,7 +126,7 @@ impl Panel for Placeholder {
         self.title
     }
 
-    fn size(&self, _available: Rect) -> Size {
+    fn size(&self, _available: Rect, _search: &str) -> Size {
         Size {
             height: 6,
             wide: self.wide,
@@ -154,12 +155,13 @@ impl Panel for Placeholder {
 /// The panels that make up `view`, in reading order.
 ///
 /// `config` carries settings some panels need (the public IP switch). Views not built yet
-/// are filled with [`Placeholder`]s; steps 5-7 swap each one for the real panel.
+/// are filled with [`Placeholder`]s; steps 6-7 swap each one for the real panel.
 pub fn for_view(view: View, config: &Config) -> Vec<Box<dyn Panel>> {
     use crate::panels::hardware::{
         CpuPanel, DrivesPanel, GpuPanel, MemoryPanel, NetworkPanel, SensorsPanel,
     };
     use crate::panels::overview::{SystemPanel, UsagePanel};
+    use crate::panels::software::{AppImagePanel, FlatpakPanel, ForeignPanel, Loader, RepoPanel};
 
     let list: Vec<Placeholder> = match view {
         View::Overview => {
@@ -175,20 +177,16 @@ pub fn for_view(view: View, config: &Config) -> Vec<Box<dyn Panel>> {
                 Box::new(SensorsPanel::new()),
             ];
         }
-        View::Software => vec![
-            Placeholder::new(
-                "Repo packages",
-                "Packages from the distro's repositories.",
-                5,
-            ),
-            Placeholder::new(
-                "AUR and foreign",
-                "Packages installed from outside the repos.",
-                5,
-            ),
-            Placeholder::new("Flatpaks", "Installed Flatpak apps.", 5),
-            Placeholder::new("AppImages", "AppImages found in the usual folders.", 5),
-        ],
+        View::Software => {
+            // One loader shared by the four cards, so the packages are read once.
+            let loader = Loader::new();
+            return vec![
+                Box::new(RepoPanel::new(loader.clone())),
+                Box::new(ForeignPanel::new(loader.clone())),
+                Box::new(FlatpakPanel::new(loader.clone())),
+                Box::new(AppImagePanel::new(loader)),
+            ];
+        }
         View::Updates => vec![
             Placeholder::new("Packages", "Pending repo, AUR and Flatpak updates.", 6),
             Placeholder::new("Firmware", "Pending firmware updates from fwupd.", 6),
@@ -222,6 +220,20 @@ pub fn columns_for(width: u16) -> u16 {
 /// panel sized with this may get a spare line, never too few.
 pub fn card_width_estimate(width: u16) -> u16 {
     width / columns_for(width)
+}
+
+/// Columns lost to a card's border (2) and padding (2).
+pub const CARD_CHROME: u16 = 4;
+
+/// About how many columns a normal (half or third width) card's contents get in a view of
+/// `available` size: the estimated card width minus its border and padding.
+pub fn card_width(available: Rect) -> u16 {
+    card_width_estimate(available.width).saturating_sub(CARD_CHROME)
+}
+
+/// The height of a card showing `lines` lines.
+pub fn card_height(lines: usize) -> u16 {
+    u16::try_from(lines).unwrap_or(u16::MAX).saturating_add(2)
 }
 
 /// The result of laying out one view's cards.
