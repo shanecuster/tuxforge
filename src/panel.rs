@@ -69,7 +69,7 @@ pub trait Panel {
     fn title(&self) -> &str;
 
     /// Which card colour this panel uses for its border, title, names and gradients.
-    /// `None` (the default, for placeholders) draws a plain card.
+    /// `None` (the default) draws a plain card.
     fn card(&self) -> Option<Card> {
         None
     }
@@ -93,82 +93,19 @@ pub trait Panel {
     fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx);
 }
 
-/// A stand-in card for a panel that a later build step fills in. It shows what is coming,
-/// so every view already has its final shape.
-pub struct Placeholder {
-    /// The card title.
-    title: &'static str,
-    /// One line on what the real panel will show.
-    about: &'static str,
-    /// The PLAN.md build step that replaces this placeholder.
-    step: u8,
-    /// Whether the real panel will be a full-width one.
-    wide: bool,
-}
-
-impl Placeholder {
-    /// A normal-width placeholder.
-    pub const fn new(title: &'static str, about: &'static str, step: u8) -> Placeholder {
-        Placeholder {
-            title,
-            about,
-            step,
-            wide: false,
-        }
-    }
-
-    /// A full-width placeholder.
-    pub const fn wide(title: &'static str, about: &'static str, step: u8) -> Placeholder {
-        Placeholder {
-            title,
-            about,
-            step,
-            wide: true,
-        }
-    }
-}
-
-impl Panel for Placeholder {
-    fn title(&self) -> &str {
-        self.title
-    }
-
-    fn size(&self, _available: Rect, _search: &str) -> Size {
-        Size {
-            height: 6,
-            wide: self.wide,
-            fill: false,
-        }
-    }
-
-    fn render(&self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
-        use ratatui::style::Style;
-        use ratatui::text::Line;
-        use ratatui::widgets::{Paragraph, Wrap};
-
-        use crate::theme::color;
-
-        let text = vec![
-            Line::styled(self.about, Style::new().fg(color(ctx.theme.fg))),
-            Line::default(),
-            Line::styled(
-                format!("Arrives in step {}.", self.step),
-                Style::new().fg(color(ctx.theme.muted)),
-            ),
-        ];
-        frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), area);
-    }
-}
-
 /// The panels that make up `view`, in reading order.
 ///
 /// `config` carries settings some panels need (the public IP switch); `history` is the
-/// shared sample history the graph cards draw. Views not built yet
-/// are filled with [`Placeholder`]s; step 7 swap each one for the real panel.
+/// shared sample history the graph cards draw. Panels that share slow data (Software,
+/// Updates, Insights) share one loader, so it is read once per view.
 pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Panel>> {
     use crate::panels::graphs::{GraphPanel, Kind};
     use crate::panels::hardware::{
         CpuPanel, DrivesPanel, GpuPanel, MemoryPanel, NetworkPanel, SensorsPanel,
+    };
+    use crate::panels::insights::{
+        ActivityPanel, BackupsPanel, CommandsPanel, FailedPanel, HoursPanel,
+        Loader as InsightsLoader, OrphansPanel,
     };
     use crate::panels::overview::{SystemPanel, UsagePanel};
     use crate::panels::software::{
@@ -177,9 +114,9 @@ pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Pa
     use crate::panels::updates::{Checker, HistoryPanel, SourcePanel, StatusPanel};
     use crate::updates::Source;
 
-    let list: Vec<Placeholder> = match view {
+    match view {
         View::Overview => {
-            return vec![
+            vec![
                 Box::new(SystemPanel::new()),
                 Box::new(UsagePanel::new()),
                 // Graphs fill the height below; hidden first in small windows.
@@ -187,10 +124,10 @@ pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Pa
                 Box::new(GraphPanel::new(Kind::Ram, history)),
                 Box::new(GraphPanel::new(Kind::Network, history)),
                 Box::new(GraphPanel::new(Kind::Temperature, history)),
-            ];
+            ]
         }
         View::Hardware => {
-            return vec![
+            vec![
                 Box::new(CpuPanel::new()),
                 Box::new(GpuPanel::new()),
                 Box::new(MemoryPanel::new()),
@@ -201,12 +138,12 @@ pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Pa
                 Box::new(GraphPanel::new(Kind::Gpu, history)),
                 Box::new(GraphPanel::new(Kind::Network, history)),
                 Box::new(GraphPanel::new(Kind::Disk, history)),
-            ];
+            ]
         }
         View::Software => {
             // One loader shared by the four cards, so the packages are read once.
             let loader = Loader::new();
-            return vec![
+            vec![
                 Box::new(RepoPanel::new(loader.clone())),
                 Box::new(ForeignPanel::new(loader.clone())),
                 Box::new(FlatpakPanel::new(loader.clone())),
@@ -214,12 +151,12 @@ pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Pa
                 // Fill cards: under the lists, hidden first in small windows.
                 Box::new(LargestPanel::new(loader.clone())),
                 Box::new(InstallsPanel::new(loader)),
-            ];
+            ]
         }
         View::Updates => {
             // One checker shared by the cards, so each source is checked once.
             let checker = Checker::new();
-            return vec![
+            vec![
                 Box::new(StatusPanel::new(checker.clone())),
                 Box::new(SourcePanel::new(Source::Repo, checker.clone())),
                 Box::new(SourcePanel::new(Source::Aur, checker.clone())),
@@ -227,19 +164,22 @@ pub fn for_view(view: View, config: &Config, history: &Shared) -> Vec<Box<dyn Pa
                 Box::new(SourcePanel::new(Source::Firmware, checker.clone())),
                 // Fill card: under the others, hidden first in small windows.
                 Box::new(HistoryPanel::new(checker)),
-            ];
+            ]
         }
-        View::Insights => vec![
-            Placeholder::new("Top commands", "Most used commands from fish and bash.", 7),
-            Placeholder::new("Failed services", "systemd units in a failed state.", 7),
-            Placeholder::new("Orphans", "Packages nothing depends on any more.", 7),
-            Placeholder::new("Backups", "Last restic run and result for each unit.", 7),
-        ],
-    };
-    // `Box<dyn Panel>` lets one list hold different panel types once real ones arrive.
-    list.into_iter()
-        .map(|p| Box::new(p) as Box<dyn Panel>)
-        .collect()
+        View::Insights => {
+            // One loader shared by the cards, so each source is read once.
+            let loader = InsightsLoader::new(config);
+            vec![
+                Box::new(BackupsPanel::new(loader.clone())),
+                Box::new(CommandsPanel::new(loader.clone())),
+                Box::new(FailedPanel::new(loader.clone())),
+                Box::new(OrphansPanel::new(loader.clone())),
+                // Fill cards: under the others, hidden first in small windows.
+                Box::new(ActivityPanel::new(loader.clone())),
+                Box::new(HoursPanel::new(loader)),
+            ]
+        }
+    }
 }
 
 /// The narrowest a card may be before the grid drops a column.

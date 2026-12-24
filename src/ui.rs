@@ -163,7 +163,7 @@ fn draw_body(frame: &mut Frame, area: Rect, app: &mut App) -> bool {
     for &(index, area) in &grid.cards {
         let panel = &app.panels()[index];
         // A panel with a card colour gets a border in that colour and its title as a filled
-        // tag, so each card is recognisable at a glance. Placeholders stay plain.
+        // tag, so each card is recognisable at a glance. A panel without a colour stays plain.
         let (border, title, card) = match panel.card() {
             Some(card) => {
                 let rgb = theme.card(card);
@@ -480,6 +480,29 @@ mod tests {
                 })
                 .count();
             assert_eq!(status, 0, "{}", theme.name);
+        }
+    }
+
+    #[test]
+    fn insights_cards_have_their_own_colours_in_every_theme() {
+        use crate::theme::Card;
+        // Only the four main cards: the fill graphs below them depend on the history
+        // this machine has, so they may not all show.
+        let insights = [
+            ("Backups", Card::Backups),
+            ("Top commands", Card::Commands),
+            ("Failed services", Card::FailedUnits),
+            ("Orphans", Card::Orphans),
+        ];
+        for theme in THEMES {
+            let buffer = render_buffer(View::Insights, theme);
+            let mut seen = Vec::new();
+            for (title, card) in insights {
+                let bg = title_background(&buffer, title);
+                assert_eq!(bg, Some(color(theme.card(card))), "{}: {title}", theme.name);
+                assert!(!seen.contains(&bg), "{}: {title}", theme.name);
+                seen.push(bg);
+            }
         }
     }
 

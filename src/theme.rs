@@ -133,6 +133,18 @@ pub enum Card {
     Pending,
     /// The Updates view's Upgrade history card (shares the Temperatures slot).
     Upgrades,
+    /// The Insights view's Top commands card (shares the CPU slot).
+    Commands,
+    /// The Insights view's Failed services card (shares the GPUs slot).
+    FailedUnits,
+    /// The Insights view's Orphans card (shares the Memory slot).
+    Orphans,
+    /// The Insights view's Backups card (shares the Drives slot).
+    Backups,
+    /// The Insights view's Shell activity card (shares the Network slot).
+    Activity,
+    /// The Insights view's Busiest hours card (shares the Temperatures slot).
+    Hours,
 }
 
 impl Card {
@@ -140,12 +152,12 @@ impl Card {
     /// views share slots; cards on the same view never do.
     pub const fn slot(self) -> usize {
         match self {
-            Card::Cpu | Card::Repo | Card::RepoUpdates => 0,
-            Card::Gpus | Card::Foreign | Card::AurUpdates => 1,
-            Card::Memory | Card::Flatpak | Card::FlatpakUpdates => 2,
-            Card::Drives | Card::AppImage | Card::Firmware => 3,
-            Card::Network | Card::Largest | Card::Pending => 4,
-            Card::Temperatures | Card::Installs | Card::Upgrades => 5,
+            Card::Cpu | Card::Repo | Card::RepoUpdates | Card::Commands => 0,
+            Card::Gpus | Card::Foreign | Card::AurUpdates | Card::FailedUnits => 1,
+            Card::Memory | Card::Flatpak | Card::FlatpakUpdates | Card::Orphans => 2,
+            Card::Drives | Card::AppImage | Card::Firmware | Card::Backups => 3,
+            Card::Network | Card::Largest | Card::Pending | Card::Activity => 4,
+            Card::Temperatures | Card::Installs | Card::Upgrades | Card::Hours => 5,
         }
     }
 
