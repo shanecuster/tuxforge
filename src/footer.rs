@@ -34,7 +34,8 @@ enum Kind {
     Search,
     /// A message ("Theme: Nord"), in normal text.
     Status,
-    /// "↓ more (j/k)", in the warning colour.
+    /// "↓ more (j/k)", in bold accent: it's a hint, not a warning, so it keeps out of the
+    /// green/yellow/red that mean health and load.
     More,
 }
 
@@ -84,7 +85,10 @@ impl Item {
             ],
             Kind::Search => vec![Span::styled(self.text.clone(), style(theme.accent))],
             Kind::Status => vec![Span::styled(self.text.clone(), style(theme.fg))],
-            Kind::More => vec![Span::styled(self.text.clone(), style(theme.warn))],
+            Kind::More => vec![Span::styled(
+                self.text.clone(),
+                style(theme.accent).add_modifier(ratatui::style::Modifier::BOLD),
+            )],
         }
     }
 }
